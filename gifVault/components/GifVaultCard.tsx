@@ -19,25 +19,113 @@ export function GifPreview({
     compact?: boolean;
     resolveGifSrc?: boolean;
 }) {
-    const [imageUrl, setImageUrl] = useState(gif.previewUrl);
+    const [mediaUrl, setMediaUrl] = useState(gif.previewUrl);
+    const [fallbackUrls, setFallbackUrls] = useState<string[]>([]);
+    const [fallbackIndex, setFallbackIndex] = useState(-1);
+    const [failed, setFailed] = useState(false);
+    const [video, setVideo] = useState(gif.format === 2);
+    const { format, gifSrc, previewUrl } = gif;
 
     useEffect(() => {
         let cancelled = false;
-        setImageUrl(gif.previewUrl);
-        if (!resolveGifSrc || !gif.gifSrc) return;
+        setFailed(false);
+        setVideo(format === 2);
+        setMediaUrl(previewUrl);
+        setFallbackUrls([]);
+        setFallbackIndex(-1);
+        if (!resolveGifSrc || !gifSrc) {
+            if (format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(previewUrl)) {
+                setVideo(true);
+            }
+            return;
+        }
 
         Promise.resolve()
-            .then(() => gif.gifSrc!())
+            .then(() => gifSrc())
             .then(value => {
                 const url = httpUrl(value);
-                if (!cancelled && url) setImageUrl(url);
+                if (!cancelled && url) {
+                    setMediaUrl(url);
+                    setVideo(format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(url));
+                }
             })
             .catch(error => logger.error("Failed to resolve a favorite GIF preview", error));
 
         return () => {
             cancelled = true;
         };
-    }, [gif, resolveGifSrc]);
+    }, [format, gif.key, gif.url, gifSrc, previewUrl, resolveGifSrc]);
+
+    function tryFallback() {
+        if (fallbackUrls.length === 0) {
+            const candidates = [gif.previewUrl, gif.url].filter(
+                (url, index, urls): url is string =>
+                    typeof url === "string" &&
+                    !!httpUrl(url) &&
+                    httpUrl(url) !== mediaUrl &&
+                    urls.indexOf(url) === index,
+            );
+            if (!candidates.length) {
+                setFailed(true);
+                return;
+            }
+            setFallbackUrls(candidates);
+            setFallbackIndex(0);
+            setMediaUrl(candidates[0]);
+            setVideo(gif.format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(candidates[0]));
+            return;
+        }
+
+        const nextIndex = fallbackIndex + 1;
+        if (nextIndex < fallbackUrls.length) {
+            setFallbackIndex(nextIndex);
+            const nextUrl = fallbackUrls[nextIndex];
+            setMediaUrl(nextUrl);
+            setVideo(gif.format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(nextUrl));
+            return;
+        }
+        setFailed(true);
+    }
+
+    if (failed) {
+        return (
+            <div
+                className={
+                    compact
+                        ? "vc-gif-vault-preview vc-gif-vault-previewUnavailable vc-gif-vault-previewCompact"
+                        : "vc-gif-vault-preview vc-gif-vault-previewUnavailable"
+                }
+                role="img"
+                aria-label={`${gif.title} preview unavailable`}
+            >
+                GIF unavailable
+            </div>
+        );
+    }
+
+    if (video) {
+        return (
+            <video
+                className={
+                    compact
+                        ? "vc-gif-vault-preview vc-gif-vault-previewCompact"
+                        : "vc-gif-vault-preview"
+                }
+                src={mediaUrl}
+                poster={httpUrl(gif.previewUrl) || undefined}
+                muted
+                loop
+                autoPlay
+                playsInline
+                onError={event => {
+                    event.currentTarget.style.visibility = "hidden";
+                    tryFallback();
+                }}
+                aria-label={gif.title}
+                key={mediaUrl}
+            />
+        );
+    }
 
     return (
         <img
@@ -46,9 +134,14 @@ export function GifPreview({
                     ? "vc-gif-vault-preview vc-gif-vault-previewCompact"
                     : "vc-gif-vault-preview"
             }
-            src={imageUrl}
+            src={mediaUrl}
             alt={gif.title}
             loading="lazy"
+            onError={event => {
+                event.currentTarget.style.visibility = "hidden";
+                tryFallback();
+            }}
+            key={mediaUrl}
         />
     );
 }

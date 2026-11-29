@@ -17,6 +17,7 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - Find a GIF quickly by title or source, sort it, and preview it before sending.
 - Keep GIF collections portable across Discord accounts with JSON backups and folder exports.
 - Recover locally saved GIF collections when Discord CDN links expire or become unavailable.
+- Keep folder, title, sort, and layout settings separate for each Discord account.
 
 ## Features
 
@@ -25,11 +26,13 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - Create, rename, and delete folders, then assign a GIF to one or more folders.
 - Reorder folders by dragging their tabs.
 - Filter favorites with **All**, **Unfiled**, and folder tabs.
+- Select multiple folders to require matches in every selected folder, with an optional exact-folder-match filter.
 - Set and rename custom GIF titles.
 - Search GIF favorites by custom title or source URL.
 - Sort by title in either direction or by newest/oldest favorite.
 - Choose compact or large GIF tiles for your preferred viewing size.
 - Fully maximizable GifVault window to make selecting, organizing and sorting your GIFs easier.
+- GIF previews automatically try alternate source URLs and show an unavailable state when a preview cannot be loaded.
 
 ### Preview and send
 
@@ -47,9 +50,11 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - **Download all GIFs** also creates a `gif-vault-export.json` manifest alongside the downloaded files, preserving custom titles, folders, assignments, filenames, and export details.
 - Restore GIFs from an exported folder, including links that are still reachable.
 - Re-upload saved media for expired or unavailable GIF links and restore it to Discord favorites with the original organization/folders.
+- Reuse confirmed restore uploads when retrying so interrupted or repeated restores do not unnecessarily create duplicate favorites.
 - Use `/uploadgifshere` to remember a channel for folder restore uploads.
 - Monitor export and restore progress, including download, manifest, link-checking, upload, and import stages.
 - Cancel export or restore operations while they are running.
+- Guard network downloads with timeouts and retries for temporary failures and retry-after responses.
 
 ## Built for transferable GIF collections
 

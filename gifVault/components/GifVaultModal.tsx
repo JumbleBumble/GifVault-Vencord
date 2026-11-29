@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import * as DataStore from "@api/DataStore";
 import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { confirmAction, sendMessage } from "@utils/discord";
@@ -31,6 +30,7 @@ import {
 import type { PointerEvent as ReactPointerEvent } from "react";
 
 import {
+    cacheGifVaultFolders,
     getFavorites,
     getGifUrl,
     isGifSortOrder,
@@ -40,6 +40,7 @@ import {
 import {
     DATA_KEY,
     EMPTY_LIBRARY,
+    SORT_KEY,
     type FavoriteGif,
     type GifLibraryData,
     type GifSortOrder,
@@ -48,6 +49,24 @@ import {
     UNFILED,
 } from "../data/types";
 import { logger } from "../logger";
+import {
+    getAccountScopedData,
+    getCurrentGifVaultAccountId,
+    isGifVaultAccountCurrent,
+    setAccountScopedData,
+    updateAccountScopedData,
+} from "../services/accountStorage";
+import {
+    createLibraryFolder,
+    deleteLibraryFolder,
+    removeLibraryGifMetadata,
+    reconcileLibraryFavoriteMetadata,
+    renameLibraryFolder,
+    reorderLibraryFolder,
+    setLibraryGifFolders,
+    setLibraryGifTitle,
+    setLibraryLayoutSize,
+} from "../services/libraryMutations";
 import { GifPreview, GifVaultCard } from "./GifVaultCard";
 
 function TileSizeIcon({ size }: { size: GifTileSize }) {
@@ -93,6 +112,8 @@ function GifVaultModal({
     const [loadError, setLoadError] = useState(false);
     const [search, setSearch] = useState("");
     const [folderFilter, setFolderFilter] = useState("");
+    const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
+    const [exactFolderMatch, setExactFolderMatch] = useState(false);
     const [sortOrder, setSortOrder] = useState<GifSortOrder>("added-newest");
     const [maximized, setMaximized] = useState(false);
     const [newFolder, setNewFolder] = useState("");
@@ -103,12 +124,15 @@ function GifVaultModal({
     const [editingGifKey, setEditingGifKey] = useState<string>();
     const [gifTitleDraft, setGifTitleDraft] = useState("");
     const [randomGif, setRandomGif] = useState<FavoriteGif>();
+    const [sendingGif, setSendingGif] = useState(false);
+    const sendingGifRef = useRef(false);
     const [saving, setSaving] = useState(false);
     const [columns, setColumns] = useState(5);
     const [gridHeight, setGridHeight] = useState(0);
     const gridRef = useRef<HTMLDivElement>(null);
     const vaultRef = useRef<HTMLDivElement>(null);
     const folderDragCleanupRef = useRef<(() => void) | null>(null);
+    const accountIdRef = useRef(getCurrentGifVaultAccountId());
     const suppressFolderClickRef = useRef(false);
 
     useEffect(() => {
@@ -118,7 +142,9 @@ function GifVaultModal({
     useEffect(() => {
         if (!maximized) return;
 
-        const modalContent = vaultRef.current?.parentElement;
+        const modalContent =
+            vaultRef.current?.closest<HTMLElement>("[role='dialog']") ??
+            vaultRef.current?.parentElement;
         if (!modalContent) return;
 
         const maxWidth = window.innerWidth * 0.95;
@@ -127,11 +153,7 @@ function GifVaultModal({
             HTMLElement,
             Map<string, { value: string; priority: string }>
         >();
-        for (
-            let element: HTMLElement | null = modalContent;
-            element && element !== document.body;
-            element = element.parentElement
-        ) {
+        for (let element: HTMLElement | null = modalContent; element; element = null) {
             const bounds = element.getBoundingClientRect();
             const resizeWidth = bounds.width < maxWidth;
             const resizeHeight = bounds.height < maxHeight;
@@ -175,23 +197,72 @@ function GifVaultModal({
 
     useEffect(() => {
         let cancelled = false;
-        DataStore.get<unknown>(DATA_KEY)
-            .then(value => {
+        const accountId = accountIdRef.current;
+        Promise.all([
+            getAccountScopedData<unknown>(DATA_KEY, DATA_KEY, accountId),
+            getAccountScopedData<string>(SORT_KEY, SORT_KEY, accountId),
+        ])
+            .then(([libraryResult, sortResult]) => {
                 if (cancelled) return;
-                setLibrary(readLibraryData(value));
+                setLibrary(readLibraryData(libraryResult.value));
+                if (
+                    typeof sortResult.value === "string" &&
+                    isGifSortOrder(sortResult.value)
+                )
+                    setSortOrder(sortResult.value);
+                setLoadError(false);
                 setLoaded(true);
             })
             .catch(error => {
                 logger.error("Failed to load GIF folder data", error);
                 if (cancelled) return;
                 setLoadError(true);
-                setLoaded(true);
+                setLoaded(false);
             });
 
         return () => {
             cancelled = true;
         };
     }, []);
+
+    useEffect(() => {
+        if (!loaded) return;
+        let cancelled = false;
+        const accountId = accountIdRef.current;
+        if (!accountId || !isGifVaultAccountCurrent(accountId)) return;
+
+        let reconciledLibrary: GifLibraryData | undefined;
+        void (async () => {
+            try {
+                await updateAccountScopedData<GifLibraryData>(
+                    DATA_KEY,
+                    oldValue => {
+                        reconciledLibrary = reconcileLibraryFavoriteMetadata(
+                            readLibraryData(oldValue),
+                            favoriteGifs.map(gif => gif.key),
+                        );
+                        return reconciledLibrary;
+                    },
+                    accountId,
+                );
+                if (
+                    cancelled ||
+                    !reconciledLibrary ||
+                    !isGifVaultAccountCurrent(accountId)
+                )
+                    return;
+                cacheGifVaultFolders(reconciledLibrary.folders);
+                setLibrary(reconciledLibrary);
+            } catch (error) {
+                if (cancelled) return;
+                logger.error("Failed to reconcile GIF Vault metadata", error);
+            }
+        })();
+
+        return () => {
+            cancelled = true;
+        };
+    }, [favoriteGifs, loaded]);
 
     useEffect(() => {
         if (favoriteGifs.length === 0) {
@@ -213,11 +284,13 @@ function GifVaultModal({
         const query = search.trim().toLocaleLowerCase();
         const filtered = titledGifs.filter(gif => {
             const assignedFolders = library.assignments[gif.key] ?? [];
-            const matchesFolder =
-                !folderFilter ||
-                (folderFilter === UNFILED
+            const matchesFolder = folderFilter
+                ? folderFilter === UNFILED
                     ? assignedFolders.length === 0
-                    : assignedFolders.includes(folderFilter));
+                    : assignedFolders.includes(folderFilter)
+                : !selectedFolders.length ||
+                  (selectedFolders.every(folder => assignedFolders.includes(folder)) &&
+                      (!exactFolderMatch || assignedFolders.length === selectedFolders.length));
             const matchesSearch =
                 !query || `${gif.title} ${gif.url}`.toLocaleLowerCase().includes(query);
             return matchesFolder && matchesSearch;
@@ -236,7 +309,15 @@ function GifVaultModal({
                       sensitivity: "base",
                   }),
         );
-    }, [folderFilter, library.assignments, search, sortOrder, titledGifs]);
+    }, [
+        exactFolderMatch,
+        folderFilter,
+        library.assignments,
+        search,
+        selectedFolders,
+        sortOrder,
+        titledGifs,
+    ]);
     const gifRows = useMemo(() => {
         const rows: FavoriteGif[][] = [];
         for (let i = 0; i < filteredGifs.length; i += columns)
@@ -264,19 +345,12 @@ function GifVaultModal({
             const nextHeight = node.clientHeight;
             setGridHeight(current => (current === nextHeight ? current : nextHeight));
 
+            const availableTileWidth = tileSize.minWidth * (maximized ? 1.5 : 1) + 12;
+            const calculatedColumns = Math.floor((node.clientWidth + 12) / availableTileWidth);
             const nextColumns =
                 library.layoutSize === "large" && !maximized
-                    ? 2
-                    : Math.max(
-                          1,
-                          Math.min(
-                              5,
-                              Math.floor(
-                                  (node.clientWidth + 12) /
-                                      (tileSize.minWidth * (maximized ? 1.5 : 1) + 12),
-                              ),
-                          ),
-                      );
+                    ? Math.max(1, Math.min(2, calculatedColumns))
+                    : Math.max(1, Math.min(5, calculatedColumns));
             setColumns(current => (current === nextColumns ? current : nextColumns));
         });
         observer.observe(node);
@@ -287,14 +361,41 @@ function GifVaultModal({
         ? Math.min(tileSize.rowHeight * 1.5, gridHeight || tileSize.rowHeight * 1.5)
         : tileSize.rowHeight;
 
-    async function saveLibrary(next: GifLibraryData) {
+    async function saveLibrary(mutate: (latest: GifLibraryData) => GifLibraryData) {
+        const accountId = accountIdRef.current;
+        if (!loaded || loadError) {
+            showToast({
+                text: "GIF Vault library data is not loaded. Retry before making changes.",
+                variant: "critical",
+            });
+            return false;
+        }
+        if (!accountId || !isGifVaultAccountCurrent(accountId)) {
+            showToast({
+                text: "The Discord account changed. Close and reopen GIF Vault.",
+                variant: "critical",
+            });
+            return false;
+        }
         setSaving(true);
         try {
-            await DataStore.set(DATA_KEY, next);
-            setLibrary(next);
+            let committed: GifLibraryData | undefined;
+            await updateAccountScopedData<GifLibraryData>(
+                DATA_KEY,
+                old => {
+                    committed = mutate(readLibraryData(old));
+                    return committed;
+                },
+                accountId,
+            );
+            if (!committed) throw new Error("GIF Vault library mutation did not commit.");
+            cacheGifVaultFolders(committed.folders);
+            setLibrary(committed);
+            return true;
         } catch (error) {
             logger.error("Failed to save GIF Vault library data", error);
             setLoadError(true);
+            return false;
         } finally {
             setSaving(false);
         }
@@ -311,11 +412,23 @@ function GifVaultModal({
 
     async function sendRandomGif() {
         if (!randomGif) return;
+        if (sendingGifRef.current) return;
+        sendingGifRef.current = true;
+        setSendingGif(true);
         try {
+            const latestGif = favoriteGifs.find(gif => gif.key === randomGif.key);
+            if (!latestGif) {
+                setRandomGif(undefined);
+                showToast({
+                    text: "That GIF is no longer in your favorites.",
+                    variant: "critical",
+                });
+                return;
+            }
             const reply = PendingReplyStore.getPendingReply(channelId);
             await sendMessage(
                 channelId,
-                { content: await getGifUrl(randomGif) },
+                { content: await getGifUrl(latestGif) },
                 false,
                 MessageActions.getSendMessageOptionsForReply(reply),
             );
@@ -327,6 +440,9 @@ function GifVaultModal({
                 text: "Failed to send the GIF. Check the Vencord console for details.",
                 variant: "critical",
             });
+        } finally {
+            sendingGifRef.current = false;
+            setSendingGif(false);
         }
     }
 
@@ -356,27 +472,22 @@ function GifVaultModal({
     }
 
     function assignFolders(gifKey: string, folders: string[]) {
-        const assignments = { ...library.assignments };
-        const uniqueFolders = [
-            ...new Set(folders.filter(folder => library.folders.includes(folder))),
-        ];
-        if (uniqueFolders.length) assignments[gifKey] = uniqueFolders;
-        else delete assignments[gifKey];
-        void saveLibrary({ ...library, assignments });
+        void saveLibrary(latest =>
+            setLibraryGifFolders(latest, gifKey, folders)
+        );
     }
 
-    function saveGifTitle(gifKey: string) {
+    async function saveGifTitle(gifKey: string) {
         const title = gifTitleDraft.trim();
         if (!title) return;
 
         const originalTitle = favoriteGifs.find(gif => gif.key === gifKey)?.title;
-        const titleOverrides = { ...library.titleOverrides };
-        if (title === originalTitle) delete titleOverrides[gifKey];
-        else titleOverrides[gifKey] = title;
-
-        void saveLibrary({ ...library, titleOverrides });
-        setEditingGifKey(undefined);
-        setGifTitleDraft("");
+        if (await saveLibrary(latest =>
+            setLibraryGifTitle(latest, gifKey, title, originalTitle ?? "")
+        )) {
+            setEditingGifKey(undefined);
+            setGifTitleDraft("");
+        }
     }
 
     async function removeFavorite(gif: FavoriteGif) {
@@ -390,6 +501,13 @@ function GifVaultModal({
                     delete current.gifs[gif.key];
                 },
                 0,
+                (error: unknown) => {
+                    logger.error("Discord failed to save a GIF Vault favorite removal", error);
+                    showToast({
+                        text: "Discord could not save the favorite removal. The GIF may return after reconnecting; its GIF Vault metadata was already cleared.",
+                        variant: "critical",
+                    });
+                },
             );
         } catch (error) {
             logger.error("Failed to remove a favorite GIF", error);
@@ -401,13 +519,21 @@ function GifVaultModal({
             return;
         }
 
-        const assignments = { ...library.assignments };
-        const titleOverrides = { ...library.titleOverrides };
-        delete assignments[gif.key];
-        delete titleOverrides[gif.key];
-        const nextLibrary = { ...library, assignments, titleOverrides };
         try {
-            await DataStore.set(DATA_KEY, nextLibrary);
+            const accountId = accountIdRef.current;
+            if (!accountId || !isGifVaultAccountCurrent(accountId))
+                throw new Error("The Discord account changed.");
+            let nextLibrary: GifLibraryData | undefined;
+            await updateAccountScopedData<GifLibraryData>(
+                DATA_KEY,
+                old => {
+                    nextLibrary = removeLibraryGifMetadata(readLibraryData(old), gif.key);
+                    return nextLibrary;
+                },
+                accountId,
+            );
+            if (!nextLibrary) throw new Error("GIF Vault metadata mutation did not commit.");
+            cacheGifVaultFolders(nextLibrary.folders);
             setLibrary(nextLibrary);
             showToast({ text: "GIF removed from favorites.", variant: "success" });
         } catch (error) {
@@ -446,36 +572,30 @@ function GifVaultModal({
 
     function createFolder() {
         const name = newFolder.trim();
-        if (
-            !name ||
-            name.toLocaleLowerCase() === UNFILED.toLocaleLowerCase() ||
-            library.folders.some(
-                folder => folder.toLocaleLowerCase() === name.toLocaleLowerCase(),
-            )
-        )
-            return;
-        void saveLibrary({ ...library, folders: [...library.folders, name] });
-        setNewFolder("");
+        if (!name) return;
+        void saveLibrary(latest => createLibraryFolder(latest, name)).then(saved => {
+            if (saved) setNewFolder("");
+        });
     }
 
-    function deleteFolder(name: string) {
-        const assignments: Record<string, string[]> = {};
-        for (const [gifKey, folders] of Object.entries(library.assignments)) {
-            const remaining = folders.filter(folder => folder !== name);
-            if (remaining.length) assignments[gifKey] = remaining;
+    async function deleteFolder(name: string) {
+        const saved = await saveLibrary(latest =>
+            deleteLibraryFolder(latest, name)
+        );
+        if (saved) {
+            if (folderFilter === name) setFolderFilter("");
+            const remainingFilters = selectedFolders.filter(folder => folder !== name);
+            if (remainingFilters.length !== selectedFolders.length) {
+                setSelectedFolders(remainingFilters);
+                if (!remainingFilters.length) setExactFolderMatch(false);
+            }
         }
-        void saveLibrary({
-            ...library,
-            folders: library.folders.filter(folder => folder !== name),
-            assignments,
-        });
-        if (folderFilter === name) setFolderFilter("");
     }
 
     function confirmDeleteFolder(name: string) {
         void confirmAction({
             title: `Delete ${name} folder?`,
-            subtitle: "GIFs assigned to this folder will become unfiled.",
+            subtitle: "This removes the folder and its assignments. GIFs keep any other folder assignments.",
             confirmText: "Delete folder",
             onConfirm: () => deleteFolder(name),
         }).catch(error => {
@@ -492,10 +612,9 @@ function GifVaultModal({
         const targetIndex = library.folders.indexOf(target);
         if (saving || sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return;
 
-        const folders = [...library.folders];
-        folders.splice(sourceIndex, 1);
-        folders.splice(targetIndex, 0, source);
-        void saveLibrary({ ...library, folders });
+        void saveLibrary(latest =>
+            reorderLibraryFolder(latest, source, target)
+        );
     }
 
     function clearFolderDrag() {
@@ -516,6 +635,9 @@ function GifVaultModal({
         folderDragCleanupRef.current?.();
         const { pointerId, clientX: startX, clientY: startY } = event;
         let isDragging = false;
+        let pointerX = startX;
+        let pointerY = startY;
+        let animationFrame: number | undefined;
 
         function getFolderAtPoint(clientX: number, clientY: number) {
             const element = document.elementFromPoint(clientX, clientY);
@@ -530,7 +652,44 @@ function GifVaultModal({
             window.removeEventListener("pointermove", onPointerMove);
             window.removeEventListener("pointerup", onPointerUp);
             window.removeEventListener("pointercancel", onPointerCancel);
+            if (animationFrame !== undefined) window.cancelAnimationFrame(animationFrame);
             if (folderDragCleanupRef.current === cleanup) folderDragCleanupRef.current = null;
+        }
+
+        function autoScroll() {
+            animationFrame = undefined;
+            if (!isDragging) return;
+
+            const folderTabs = vaultRef.current?.querySelector<HTMLElement>(
+                ".vc-gif-vault-folderTabs",
+            );
+            if (folderTabs) {
+                const bounds = folderTabs.getBoundingClientRect();
+                const edgeSize = Math.min(56, bounds.width / 3);
+                const maxScroll = folderTabs.scrollWidth - folderTabs.clientWidth;
+                let direction = 0;
+                let distanceFromEdge = 0;
+
+                if (pointerX >= bounds.left && pointerX <= bounds.right) {
+                    if (pointerX < bounds.left + edgeSize && folderTabs.scrollLeft > 0) {
+                        direction = -1;
+                        distanceFromEdge = pointerX - bounds.left;
+                    } else if (
+                        pointerX > bounds.right - edgeSize &&
+                        folderTabs.scrollLeft < maxScroll
+                    ) {
+                        direction = 1;
+                        distanceFromEdge = bounds.right - pointerX;
+                    }
+                }
+
+                if (direction) {
+                    const speed = Math.ceil((1 - distanceFromEdge / edgeSize) * 18);
+                    folderTabs.scrollLeft += direction * speed;
+                    setDragOverFolder(getFolderAtPoint(pointerX, pointerY));
+                    animationFrame = window.requestAnimationFrame(autoScroll);
+                }
+            }
         }
 
         function finish(pointerEvent: PointerEvent, commit: boolean) {
@@ -551,6 +710,8 @@ function GifVaultModal({
 
         function onPointerMove(pointerEvent: PointerEvent) {
             if (pointerEvent.pointerId !== pointerId) return;
+            pointerX = pointerEvent.clientX;
+            pointerY = pointerEvent.clientY;
             if (!isDragging) {
                 if (Math.hypot(pointerEvent.clientX - startX, pointerEvent.clientY - startY) < 6)
                     return;
@@ -559,6 +720,8 @@ function GifVaultModal({
             }
             pointerEvent.preventDefault();
             setDragOverFolder(getFolderAtPoint(pointerEvent.clientX, pointerEvent.clientY));
+            if (animationFrame === undefined)
+                animationFrame = window.requestAnimationFrame(autoScroll);
         }
 
         function onPointerUp(pointerEvent: PointerEvent) {
@@ -580,7 +743,7 @@ function GifVaultModal({
         setFolderNameDraft(name);
     }
 
-    function renameFolder(oldName: string) {
+    async function renameFolder(oldName: string) {
         const newName = folderNameDraft.trim();
         if (
             !newName ||
@@ -593,20 +756,26 @@ function GifVaultModal({
         )
             return;
 
-        const assignments = Object.fromEntries(
-            Object.entries(library.assignments).map(([gifKey, folders]) => [
-                gifKey,
-                folders.map(folder => (folder === oldName ? newName : folder)),
-            ]),
+        const saved = await saveLibrary(latest =>
+            renameLibraryFolder(latest, oldName, newName)
         );
-        void saveLibrary({
-            ...library,
-            folders: library.folders.map(folder => (folder === oldName ? newName : folder)),
-            assignments,
-        });
-        if (folderFilter === oldName) setFolderFilter(newName);
-        setEditingFolder(undefined);
-        setFolderNameDraft("");
+        if (saved) {
+            if (folderFilter === oldName) setFolderFilter(newName);
+            setSelectedFolders(
+                selectedFolders.map(folder => (folder === oldName ? newName : folder)),
+            );
+            setEditingFolder(undefined);
+            setFolderNameDraft("");
+        }
+    }
+
+    function toggleFolderFilter(name: string) {
+        const nextFolders = selectedFolders.includes(name)
+            ? selectedFolders.filter(folder => folder !== name)
+            : [...selectedFolders, name];
+        setFolderFilter("");
+        setSelectedFolders(nextFolders);
+        if (!nextFolders.length) setExactFolderMatch(false);
     }
 
     const newFolderName = newFolder.trim().toLocaleLowerCase();
@@ -709,9 +878,13 @@ function GifVaultModal({
                                 <Button
                                     variant="primary"
                                     onClick={sendRandomGif}
-                                    disabled={!randomGif}
+                                    disabled={!randomGif || sendingGif}
                                 >
-                                    {pendingReply ? "Send as reply" : "Send to chat"}
+                                    {sendingGif
+                                        ? "Sending..."
+                                        : pendingReply
+                                          ? "Send as reply"
+                                          : "Send to chat"}
                                 </Button>
                             </div>
                         </div>
@@ -745,7 +918,9 @@ function GifVaultModal({
                                         aria-pressed={library.layoutSize === size}
                                         title={`${TILE_SIZES[size].label} GIF tiles`}
                                         onClick={() =>
-                                            void saveLibrary({ ...library, layoutSize: size })
+                                            void saveLibrary(latest =>
+                                                setLibraryLayoutSize(latest, size)
+                                            )
                                         }
                                         disabled={saving}
                                     >
@@ -790,13 +965,91 @@ function GifVaultModal({
                                     { label: "Title Z–A", value: "title-desc" },
                                 ]}
                                 onChange={value => {
-                                    if (typeof value === "string" && isGifSortOrder(value))
+                                    if (typeof value === "string" && isGifSortOrder(value)) {
                                         setSortOrder(value);
+                                        const accountId = accountIdRef.current;
+                                        if (accountId && isGifVaultAccountCurrent(accountId)) {
+                                            void setAccountScopedData(
+                                                SORT_KEY,
+                                                value,
+                                                accountId,
+                                            ).catch(error => {
+                                                logger.error(
+                                                    "Failed to save GIF Vault sort preference",
+                                                    error,
+                                                );
+                                            });
+                                        }
+                                    }
                                 }}
                                 closeOnSelect
                                 maxVisibleItems={4}
                             />
                         </div>
+                        {library.folders.length > 0 && (
+                            <details className="vc-gif-vault-folderFilter">
+                                <summary>
+                                    <span>Filter folders</span>
+                                    <span className="vc-gif-vault-folderFilterCount">
+                                        {selectedFolders.length
+                                            ? `${selectedFolders.length} selected`
+                                            : folderFilter
+                                              ? "Tab active"
+                                              : "Any"}
+                                    </span>
+                                </summary>
+                                <div className="vc-gif-vault-folderFilterPanel">
+                                    <div className="vc-gif-vault-folderFilterHeading">
+                                        <strong>Match GIFs in every selected folder</strong>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setFolderFilter("");
+                                                setSelectedFolders([]);
+                                                setExactFolderMatch(false);
+                                            }}
+                                            disabled={!selectedFolders.length && !folderFilter}
+                                        >
+                                            Clear
+                                        </button>
+                                    </div>
+                                    <div className="vc-gif-vault-folderFilterOptions">
+                                        {library.folders.map(folder => (
+                                            <button
+                                                key={folder}
+                                                type="button"
+                                                className={`vc-gif-vault-folderFilterOption${selectedFolders.includes(folder) ? " vc-gif-vault-folderFilterOptionSelected" : ""}`}
+                                                onClick={() => toggleFolderFilter(folder)}
+                                                aria-pressed={selectedFolders.includes(folder)}
+                                            >
+                                                <span aria-hidden="true">
+                                                    {selectedFolders.includes(folder) ? "✓" : ""}
+                                                </span>
+                                                {folder}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    <label className="vc-gif-vault-folderFilterExact">
+                                        <input
+                                            type="checkbox"
+                                            checked={exactFolderMatch}
+                                            onChange={event =>
+                                                setExactFolderMatch(event.currentTarget.checked)
+                                            }
+                                            disabled={!selectedFolders.length}
+                                        />
+                                        <span>Only these folders</span>
+                                    </label>
+                                    <p>
+                                        {selectedFolders.length
+                                            ? exactFolderMatch
+                                                ? "GIFs in any additional folder are excluded."
+                                                : "GIFs may also be in other folders."
+                                            : "Choose folders here; tabs are quick filters."}
+                                    </p>
+                                </div>
+                            </details>
+                        )}
                         <span className="vc-gif-vault-count">
                             {filteredGifs.length} GIF{filteredGifs.length === 1 ? "" : "s"}
                         </span>
@@ -841,8 +1094,15 @@ function GifVaultModal({
                                 >
                                     <button
                                         type="button"
-                                        onClick={() => setFolderFilter(folder.value)}
-                                        aria-pressed={folderFilter === folder.value}
+                                        onClick={() => {
+                                            setFolderFilter(folder.value);
+                                            setSelectedFolders([]);
+                                            setExactFolderMatch(false);
+                                        }}
+                                        aria-pressed={
+                                            folderFilter === folder.value &&
+                                            selectedFolders.length === 0
+                                        }
                                         title={`Show ${folder.label} GIFs`}
                                     >
                                         <span>{folder.label}</span>
@@ -913,7 +1173,7 @@ function GifVaultModal({
                     ) : filteredGifs.length ? (
                         <div className="vc-gif-vault-gridScroller" ref={gridRef}>
                             <ListScrollerThin
-                                key={sortOrder}
+                                key={`${sortOrder}:${columns}:${library.layoutSize}:${search}:${folderFilter}:${selectedFolders.join(",")}:${exactFolderMatch}`}
                                 className="vc-gif-vault-gridScrollerInner"
                                 innerClassName="vc-gif-vault-gridContent"
                                 sections={[gifRows.length]}

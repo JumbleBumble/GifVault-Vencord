@@ -8,6 +8,16 @@ import { UserSettingsProtoStore } from "@webpack/common";
 
 import { EMPTY_LIBRARY, type FavoriteGif, type GifLibraryData, type GifSortOrder } from "./types";
 
+let gifVaultFolderCache: string[] = [];
+
+export function cacheGifVaultFolders(folders: string[]) {
+    gifVaultFolderCache = [...folders];
+}
+
+export function getCachedGifVaultFolders() {
+    return gifVaultFolderCache;
+}
+
 export function isGifSortOrder(value: string): value is GifSortOrder {
     return (
         value === "added-oldest" ||
@@ -18,7 +28,13 @@ export function isGifSortOrder(value: string): value is GifSortOrder {
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null;
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        !Array.isArray(value) &&
+        (Object.getPrototypeOf(value) === Object.prototype ||
+            Object.getPrototypeOf(value) === null)
+    );
 }
 
 function uint32OrZero(value: unknown): number {
@@ -66,14 +82,18 @@ export function normalizeGifFavoriteKey(value: unknown): string | undefined {
 
     const url = new URL(validUrl);
     const hostname = url.hostname.toLocaleLowerCase();
-    if (
+    const isDiscordAttachment =
         (hostname === "cdn.discordapp.com" ||
             hostname === "media.discordapp.net" ||
             hostname.endsWith(".discordapp.net")) &&
         (url.pathname.startsWith("/attachments/") ||
-            url.pathname.startsWith("/ephemeral-attachments/"))
-    ) {
+            url.pathname.startsWith("/ephemeral-attachments/"));
+    if (isDiscordAttachment) {
         for (const param of ["ex", "is", "hm"]) url.searchParams.delete(param);
+        if (hostname === "media.discordapp.net") {
+            url.hostname = "cdn.discordapp.com";
+            for (const param of ["width", "height", "size"]) url.searchParams.delete(param);
+        }
     }
     return url.href;
 }
@@ -120,8 +140,8 @@ function getFavoriteDownloadUrl(key: string, value: Record<string, unknown>): st
 export function getFavorites(): FavoriteGif[] {
     const favoriteGifs = UserSettingsProtoStore.frecencyWithoutFetchingLatest.favoriteGifs as
         | {
-              gifs?: Record<string, unknown>;
-          }
+            gifs?: Record<string, unknown>;
+        }
         | undefined;
     if (!favoriteGifs?.gifs) return [];
 
@@ -145,8 +165,8 @@ export function getFavorites(): FavoriteGif[] {
                         typeof value.title === "string" && value.title
                             ? value.title
                             : typeof value.name === "string" && value.name
-                              ? value.name
-                              : new URL(url).hostname,
+                                ? value.name
+                                : new URL(url).hostname,
                     url,
                     previewUrl,
                     format: value.format === 2 ? 2 : 1,
@@ -173,28 +193,31 @@ export function getFavorites(): FavoriteGif[] {
         ];
     });
 
-    const hasNativeOrder = favorites.every(({ order }) => order !== undefined);
-    favorites.sort((a, b) =>
-        hasNativeOrder
-            ? a.order! - b.order! || a.fallbackOrder - b.fallbackOrder
-            : a.fallbackOrder - b.fallbackOrder,
-    );
+    favorites.sort((a, b) => {
+        if (a.order !== undefined && b.order !== undefined)
+            return a.order - b.order || a.fallbackOrder - b.fallbackOrder;
+        if (a.order !== undefined) return -1;
+        if (b.order !== undefined) return 1;
+        return a.fallbackOrder - b.fallbackOrder;
+    });
     return favorites.map(({ gif }) => gif);
 }
 
 export function getNativeFavoriteMap(): Record<string, unknown> {
     const favoriteGifs = UserSettingsProtoStore.frecencyWithoutFetchingLatest.favoriteGifs as
         | {
-              gifs?: Record<string, unknown>;
-          }
+            gifs?: Record<string, unknown>;
+        }
         | undefined;
     return favoriteGifs?.gifs ?? {};
 }
 
 export async function getGifUrl(gif: FavoriteGif): Promise<string> {
     if (gif.gifSrc) {
-        const resolved = httpUrl(await gif.gifSrc());
-        if (resolved) return resolved;
+        try {
+            const resolved = httpUrl(await gif.gifSrc());
+            if (resolved) return resolved;
+        } catch { }
     }
     return gif.downloadUrl ?? gif.url;
 }
@@ -206,7 +229,9 @@ export async function getGifUrlCandidates(gif: FavoriteGif): Promise<string[]> {
         if (url && !candidates.includes(url)) candidates.push(url);
     }
     if (gif.gifSrc) {
-        addCandidate(await gif.gifSrc());
+        try {
+            addCandidate(await gif.gifSrc());
+        } catch { }
     }
     for (const url of [gif.downloadUrl, gif.url, gif.previewUrl]) addCandidate(url);
     return candidates;
@@ -216,8 +241,8 @@ export function readLibraryData(value: unknown): GifLibraryData {
     if (!isRecord(value)) return EMPTY_LIBRARY;
     const folders = Array.isArray(value.folders)
         ? value.folders.filter(
-              (folder): folder is string => typeof folder === "string" && folder.length > 0,
-          )
+            (folder): folder is string => typeof folder === "string" && folder.length > 0,
+        )
         : [];
     const assignments: Record<string, string[]> = {};
     if (isRecord(value.assignments)) {
@@ -227,10 +252,10 @@ export function readLibraryData(value: unknown): GifLibraryData {
                 typeof assignedFolders === "string"
                     ? [assignedFolders]
                     : Array.isArray(assignedFolders)
-                      ? assignedFolders.filter(
+                        ? assignedFolders.filter(
                             (folder): folder is string => typeof folder === "string",
                         )
-                      : [];
+                        : [];
             const validFolders = [...new Set(values.filter(folder => folders.includes(folder)))];
             if (validFolders.length) assignments[key] = validFolders;
         }
@@ -251,7 +276,56 @@ export function readLibraryData(value: unknown): GifLibraryData {
     }
     const layoutSize =
         value.layoutSize === "medium" || value.layoutSize === "large" ? value.layoutSize : "small";
-    return { folders: [...new Set(folders)], assignments, titleOverrides, layoutSize };
+    const normalizedFolders = [...new Set(folders)];
+    const folderIds: Record<string, string> = {};
+    const folderNamesById: Record<string, string> = {};
+    for (const [index, folder] of normalizedFolders.entries()) {
+        const suppliedId =
+            isRecord(value.folderIds) &&
+                typeof value.folderIds[folder] === "string"
+                ? value.folderIds[folder]
+                : undefined;
+        const suppliedName =
+            suppliedId &&
+                isRecord(value.folderNamesById) &&
+                typeof value.folderNamesById[suppliedId] === "string"
+                ? value.folderNamesById[suppliedId]
+                : undefined;
+        const id = suppliedId && suppliedName ? suppliedId : `folder-${index + 1}`;
+        folderIds[folder] = id;
+        folderNamesById[id] = folder;
+    }
+
+    const folderAssignmentsById: Record<string, string[]> = {};
+    if (isRecord(value.folderAssignmentsById)) {
+        for (const [key, assignedIds] of Object.entries(value.folderAssignmentsById)) {
+            if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+            if (!Array.isArray(assignedIds)) continue;
+            const validIds = [...new Set(assignedIds.filter(id =>
+                typeof id === "string" && Object.hasOwn(folderNamesById, id)
+            ))];
+            if (validIds.length) folderAssignmentsById[key] = validIds;
+        }
+    }
+    for (const [key, assignedFolders] of Object.entries(assignments)) {
+        const assignedIds = assignedFolders
+            .map(folder => folderIds[folder])
+            .filter((id): id is string => typeof id === "string");
+        if (assignedIds.length)
+            folderAssignmentsById[key] = [
+                ...new Set([...(folderAssignmentsById[key] ?? []), ...assignedIds]),
+            ];
+    }
+
+    return {
+        folders: normalizedFolders,
+        assignments,
+        titleOverrides,
+        layoutSize,
+        folderIds,
+        folderNamesById,
+        folderAssignmentsById,
+    };
 }
 
 export function selectedFolderValue(value: unknown): string | undefined {

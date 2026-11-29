@@ -160,6 +160,15 @@
     width: 100%;
 }
 
+.vc-gif-vault-previewUnavailable {
+    align-items: center;
+    color: var(--text-muted);
+    display: flex;
+    font-size: 12px;
+    justify-content: center;
+    text-align: center;
+}
+
 .vc-gif-vault-previewPlaceholder {
     align-items: center;
     color: var(--text-muted);
@@ -316,8 +325,167 @@
     white-space: nowrap;
 }
 
+.vc-gif-vault-sort [class*="menu"] {
+    background-color: var(--background-base-lower) !important;
+}
+
 .vc-gif-vault-libraryTools {
     margin: 16px 0 10px;
+}
+
+.vc-gif-vault-folderFilter {
+    flex: none;
+    position: relative;
+}
+
+.vc-gif-vault-folderFilter[open] {
+    z-index: 2;
+}
+
+.vc-gif-vault-folderFilter > summary {
+    align-items: center;
+    background: var(--background-tertiary);
+    border-radius: 6px;
+    color: var(--interactive-normal);
+    cursor: pointer;
+    display: flex;
+    font-size: 12px;
+    gap: 8px;
+    list-style: none;
+    min-height: 36px;
+    padding: 0 10px;
+}
+
+.vc-gif-vault-folderFilter > summary::-webkit-details-marker {
+    display: none;
+}
+
+.vc-gif-vault-folderFilter > summary::after {
+    content: "▾";
+    margin-left: auto;
+    transition: transform 120ms ease;
+}
+
+.vc-gif-vault-folderFilter[open] > summary::after {
+    transform: rotate(180deg);
+}
+
+.vc-gif-vault-folderFilter > summary:hover,
+.vc-gif-vault-folderFilter[open] > summary {
+    background: var(--background-modifier-hover);
+    color: var(--header-primary);
+}
+
+.vc-gif-vault-folderFilter > summary:focus-visible {
+    outline: 2px solid var(--brand-500);
+    outline-offset: 2px;
+}
+
+.vc-gif-vault-folderFilterCount {
+    color: var(--text-muted);
+}
+
+.vc-gif-vault-folderFilterPanel {
+    background: var(--background-base-lower) !important;
+    border: 1px solid var(--background-modifier-accent);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+    box-sizing: border-box;
+    min-width: min(280px, calc(100vw - 48px));
+    padding: 10px;
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    width: min(320px, calc(100vw - 48px));
+}
+
+.vc-gif-vault-folderFilterHeading {
+    align-items: center;
+    color: var(--header-primary);
+    display: flex;
+    font-size: 12px;
+    gap: 8px;
+    justify-content: space-between;
+    margin-bottom: 8px;
+}
+
+.vc-gif-vault-folderFilterHeading button {
+    background: transparent;
+    border: 0;
+    color: var(--text-link);
+    cursor: pointer;
+    font: inherit;
+    padding: 4px;
+}
+
+.vc-gif-vault-folderFilterHeading button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.vc-gif-vault-folderFilterOptions {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: min(240px, 40vh);
+    overflow-y: auto;
+}
+
+.vc-gif-vault-folderFilterOption {
+    align-items: center;
+    background: transparent;
+    border: 0;
+    border-radius: 4px;
+    color: var(--text-normal);
+    cursor: pointer;
+    display: flex;
+    font: inherit;
+    gap: 8px;
+    min-height: 30px;
+    padding: 4px 6px;
+    text-align: left;
+}
+
+.vc-gif-vault-folderFilterOption:hover {
+    background: var(--background-modifier-hover);
+}
+
+.vc-gif-vault-folderFilterOptionSelected {
+    background: var(--background-modifier-selected);
+    color: var(--header-primary);
+}
+
+.vc-gif-vault-folderFilterOption > span {
+    color: var(--status-positive);
+    flex: 0 0 16px;
+    text-align: center;
+}
+
+.vc-gif-vault-folderFilterExact {
+    align-items: center;
+    border-top: 1px solid var(--background-modifier-accent);
+    color: var(--text-normal);
+    cursor: pointer;
+    display: flex;
+    font-size: 12px;
+    gap: 8px;
+    margin-top: 8px;
+    padding-top: 10px;
+}
+
+.vc-gif-vault-folderFilterExact input {
+    accent-color: var(--brand-500);
+    margin: 0;
+}
+
+.vc-gif-vault-folderFilterExact input:disabled {
+    cursor: not-allowed;
+}
+
+.vc-gif-vault-folderFilterPanel > p {
+    color: var(--text-muted);
+    font-size: 11px;
+    margin: 8px 0 0;
 }
 
 .vc-gif-vault-count,
@@ -325,6 +493,13 @@
     color: var(--text-muted);
     flex: none;
     font-size: 12px;
+}
+
+.vc-gif-vault-count {
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+    width: 76px;
 }
 
 .vc-gif-vault-folderTabs {

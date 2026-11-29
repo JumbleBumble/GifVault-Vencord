@@ -6,10 +6,25 @@
 
 import { Paragraph } from "@components/Paragraph";
 import { RenderModalProps } from "@vencord/discord-types";
-import { ChannelStore, ConfirmModal, Modal, openModal, TextInput, useState } from "@webpack/common";
+import {
+    ChannelStore,
+    ConfirmModal,
+    Modal,
+    openModal,
+    PermissionStore,
+    PermissionsBits,
+    TextInput,
+    useState,
+} from "@webpack/common";
 
 export function askAboutExpiredGifUploads() {
     return new Promise<boolean>(resolve => {
+        let settled = false;
+        const settle = (value: boolean) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
         openModal(modalProps => (
             <ConfirmModal
                 {...modalProps}
@@ -17,10 +32,32 @@ export function askAboutExpiredGifUploads() {
                 subtitle="GIF Vault found an organization manifest. It can upload locally saved GIFs with expired or unavailable links to Discord, then add them back with their original folders."
                 confirmText="Yes, upload and restore"
                 cancelText="No, use valid URLs only"
-                onConfirm={() => resolve(true)}
-                onCloseCallback={() => resolve(false)}
+                onConfirm={() => settle(true)}
+                onCloseCallback={() => settle(false)}
             />
-        ));
+        ), { modalKey: "GifVault-restore-expired-links" });
+    });
+}
+
+export function askAboutIndeterminateGifUpload(filename: string) {
+    return new Promise<boolean>(resolve => {
+        let settled = false;
+        const settle = (value: boolean) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+        openModal(modalProps => (
+            <ConfirmModal
+                {...modalProps}
+                title="Could not verify GIF source"
+                subtitle={`GIF Vault couldn't verify "${filename}" because of CORS or a network issue. Upload the local file anyway? If the original is still available, this could create a duplicate favorite.`}
+                confirmText="Upload local file"
+                cancelText="Skip this GIF"
+                onConfirm={() => settle(true)}
+                onCloseCallback={() => settle(false)}
+            />
+        ), { modalKey: "GifVault-restore-indeterminate-upload" });
     });
 }
 
@@ -39,6 +76,21 @@ function GifRestoreChannelModal({
 
     const validChannelId = /^\d{17,20}$/.test(channelId.trim());
     const channel = validChannelId ? ChannelStore.getChannel(channelId.trim()) : undefined;
+    const isPrivateChannel =
+        !!channel &&
+        (typeof channel.isPrivate === "function"
+            ? channel.isPrivate()
+            : !channel.guild_id);
+    const canSend =
+        !!channel &&
+        (isPrivateChannel ||
+            (typeof channel.guild_id === "string" &&
+                PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)));
+    const canAttach =
+        !!channel &&
+        (isPrivateChannel ||
+            (typeof channel.guild_id === "string" &&
+                PermissionStore.can(PermissionsBits.ATTACH_FILES, channel)));
 
     return (
         <Modal
@@ -54,7 +106,7 @@ function GifRestoreChannelModal({
                     text: "Proceed with restore",
                     variant: "primary",
                     onClick: () => onProceed(channelId.trim()),
-                    disabled: !channel,
+                    disabled: !channel || !canSend || !canAttach,
                 },
             ]}
         >
@@ -87,6 +139,12 @@ function GifRestoreChannelModal({
                         access it.
                     </Paragraph>
                 )}
+                {channel && (!canSend || !canAttach) && (
+                    <Paragraph>
+                        GIF Vault cannot send attachments in this channel. Discord is missing send
+                        or attach-files permission.
+                    </Paragraph>
+                )}
             </div>
         </Modal>
     );
@@ -94,19 +152,28 @@ function GifRestoreChannelModal({
 
 export function askForGifRestoreChannel(initialChannelId: string) {
     return new Promise<string | undefined>(resolve => {
+        let settled = false;
+        const settle = (channelId: string | undefined) => {
+            if (settled) return;
+            settled = true;
+            resolve(channelId);
+        };
         openModal(modalProps => (
             <GifRestoreChannelModal
                 modalProps={modalProps}
                 initialChannelId={initialChannelId}
                 onProceed={channelId => {
+                    settle(channelId);
                     modalProps.onClose();
-                    resolve(channelId);
                 }}
                 onCancel={() => {
                     modalProps.onClose();
-                    resolve(undefined);
+                    settle(undefined);
                 }}
             />
-        ));
+        ), {
+            modalKey: "GifVault-restore-channel",
+            onCloseCallback: () => settle(undefined),
+        });
     });
 }

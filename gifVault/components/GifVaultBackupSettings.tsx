@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import * as DataStore from "@api/DataStore";
 import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { Paragraph } from "@components/Paragraph";
@@ -35,7 +34,22 @@ import {
     updateGifExportStatus,
 } from "../services/backup";
 import { readGifFolderManifest, restoreGifFolder, uploadGifFilesToChannel } from "../services/restore";
-import { askAboutExpiredGifUploads, askForGifRestoreChannel } from "./GifRestoreDialogs";
+import {
+    getAccountScopedData,
+    setAccountScopedData,
+} from "../services/accountStorage";
+import {
+    askAboutExpiredGifUploads,
+    askAboutIndeterminateGifUpload,
+    askForGifRestoreChannel,
+} from "./GifRestoreDialogs";
+import {
+    cancelGifVaultOperation,
+    finishGifVaultOperation,
+    startGifVaultOperation,
+    subscribeGifVaultOperation,
+    updateGifVaultOperation,
+} from "../services/operationManager";
 
 let gifExportAbortController: AbortController | null = null;
 
@@ -57,9 +71,33 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             [],
         );
 
+        useEffect(
+            () => {
+                const unsubscribe = subscribeGifVaultOperation(operation => {
+                    if (!operation) {
+                        setBusy(false);
+                        return;
+                    }
+                    setBusy(true);
+                    if (operation.exportProgress) setExportProgress(operation.exportProgress);
+                    if (operation.restoreProgress) setRestoreProgress(operation.restoreProgress);
+                });
+                return () => {
+                    unsubscribe();
+                };
+            },
+            [],
+        );
+
         async function exportBackup() {
             setExportProgress(undefined);
             setBusy(true);
+            const operation = startGifVaultOperation("export");
+            if (!operation) {
+                setBusy(false);
+                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                return;
+            }
             try {
                 await exportGifVaultBackup();
                 showToast({ text: "GIF Vault backup exported.", variant: "success" });
@@ -67,15 +105,29 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 logger.error("Failed to export GIF Vault backup", error);
                 showToast({ text: "Failed to export the GIF Vault backup.", variant: "critical" });
             } finally {
+                finishGifVaultOperation(operation.id);
                 setBusy(false);
             }
         }
 
         async function restoreFromDirectory(directory: GifFolderDirectory) {
-            setRestoreProgress({ completed: 0, total: 0, phase: "preparing" });
+            const initialProgress: GifFolderRestoreProgress = {
+                completed: 0,
+                total: 0,
+                phase: "preparing",
+            };
+            setRestoreProgress(initialProgress);
             setBusy(true);
-            const controller = new AbortController();
+            const operation = startGifVaultOperation("restore");
+            if (!operation) {
+                setBusy(false);
+                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                setRestoreProgress(undefined);
+                return;
+            }
+            const controller = operation.controller;
             exportAbortRef.current = controller;
+            updateGifVaultOperation(operation.id, { restoreProgress: initialProgress });
 
             try {
                 const manifest = await readGifFolderManifest(directory);
@@ -86,7 +138,10 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     uploadExpired = await askAboutExpiredGifUploads();
                     if (uploadExpired) {
                         const savedChannelId =
-                            (await DataStore.get<string>(RESTORE_CHANNEL_KEY)) ?? "";
+                            (await getAccountScopedData<string>(
+                                RESTORE_CHANNEL_KEY,
+                                RESTORE_CHANNEL_KEY,
+                            )).value ?? "";
                         channelId = await askForGifRestoreChannel(savedChannelId);
                         if (!channelId) {
                             showToast({
@@ -96,10 +151,14 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                             setRestoreProgress(undefined);
                             return;
                         }
-                        await DataStore.set(RESTORE_CHANNEL_KEY, channelId);
+                        await setAccountScopedData(RESTORE_CHANNEL_KEY, channelId);
                     }
                 } else {
-                    const savedChannelId = (await DataStore.get<string>(RESTORE_CHANNEL_KEY)) ?? "";
+                    const savedChannelId =
+                        (await getAccountScopedData<string>(
+                            RESTORE_CHANNEL_KEY,
+                            RESTORE_CHANNEL_KEY,
+                        )).value ?? "";
                     channelId = await askForGifRestoreChannel(savedChannelId);
                     if (!channelId) {
                         showToast({
@@ -110,19 +169,26 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                         return;
                     }
                     uploadExpired = true;
-                    await DataStore.set(RESTORE_CHANNEL_KEY, channelId);
+                    await setAccountScopedData(RESTORE_CHANNEL_KEY, channelId);
                 }
 
-                const added = await restoreGifFolder(
+                const result = await restoreGifFolder(
                     directory,
                     uploadExpired,
                     channelId,
                     controller.signal,
-                    setRestoreProgress,
+                    progress => {
+                        setRestoreProgress(progress);
+                        updateGifVaultOperation(operation.id, { restoreProgress: progress });
+                    },
+                    manifest,
+                    askAboutIndeterminateGifUpload,
                 );
                 showToast({
-                    text: `GIF Vault folder restored. Added ${added} favorite GIF${added === 1 ? "" : "s"}.`,
-                    variant: "success",
+                    text: result.completedWithErrors
+                        ? `GIF Vault restore completed with errors: ${result.originalTotal} total, ${result.reusedLinks} reused, ${result.recoveredUploads} recovered, ${result.existing} existing, ${result.merged} repaired, ${result.missingMedia} missing, ${result.errors} failed, ${result.skipped} skipped.`
+                        : `GIF Vault folder restored: ${result.originalTotal} total, ${result.added} added, ${result.reusedLinks} reused, ${result.recoveredUploads} recovered, ${result.existing} existing, ${result.merged} repaired.`,
+                    variant: result.completedWithErrors ? "critical" : "success",
                 });
             } catch (error) {
                 if (error instanceof DOMException && error.name === "AbortError") {
@@ -138,8 +204,12 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     setRestoreProgress(undefined);
                 }
             } finally {
+                if (Native && typeof directory === "string")
+                    Native.revokeFolder(directory);
                 gifExportAbortController = null;
                 exportAbortRef.current = null;
+                finishGifVaultOperation(operation.id);
+                setBusy(false);
             }
         }
 
@@ -148,7 +218,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             setBusy(true);
             try {
                 if (Native) {
-                    const folderPath = await Native.selectFolder();
+                    const folderPath = await Native.selectFolder("restore");
                     if (folderPath) await restoreFromDirectory(folderPath);
                     return;
                 }
@@ -177,16 +247,34 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             const files = Array.from(input.files ?? []);
             input.value = "";
             if (!files.length) return;
+            const oversized = files.find(file => file.size > 25 * 1024 * 1024);
+            if (oversized) {
+                showToast({
+                    text: `"${oversized.name}" is over the 25 MB restore upload limit.`,
+                    variant: "critical",
+                });
+                return;
+            }
 
             const manifestFile = files.find(file => file.name === "gif-vault-export.json");
             if (manifestFile) {
                 try {
+                    if (manifestFile.size > 5 * 1024 * 1024)
+                        throw new Error("The selected GIF Vault manifest is too large.");
                     const manifest = JSON.parse(await manifestFile.text()) as unknown;
                     if (!isGifFolderManifest(manifest))
                         throw new Error("This is not a supported GIF Vault folder manifest.");
-                    showToast({
-                        text: "A folder manifest was selected. Please select the containing folder so GIF files can be restored.",
-                        variant: "critical",
+                    const filesByName: Record<string, File> = {};
+                    for (const file of files) {
+                        if (Object.prototype.hasOwnProperty.call(filesByName, file.name))
+                            throw new Error(`Multiple selected files use the filename "${file.name}".`);
+                        filesByName[file.name] = file;
+                    }
+                    if (!filesByName["gif-vault-export.json"])
+                        throw new Error("The selected folder files do not include the GIF Vault manifest.");
+                    await restoreFromDirectory({
+                        kind: "files",
+                        files: filesByName,
                     });
                 } catch (error) {
                     logger.error("Failed to read selected GIF manifest", error);
@@ -198,24 +286,40 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 return;
             }
 
-            setBusy(true);
-            setRestoreProgress({ completed: 0, total: files.length, phase: "preparing" });
-            const savedChannelId = (await DataStore.get<string>(RESTORE_CHANNEL_KEY)) ?? "";
-            const channelId = await askForGifRestoreChannel(savedChannelId);
-            if (!channelId) {
+            const operation = startGifVaultOperation("restore");
+            if (!operation) {
                 setBusy(false);
                 setRestoreProgress(undefined);
-                showToast({
-                    text: "A Discord upload channel is required. Use /uploadgifshere or enter a valid channel ID.",
-                    variant: "critical",
-                });
+                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
                 return;
             }
-            await DataStore.set(RESTORE_CHANNEL_KEY, channelId);
-
-            const controller = new AbortController();
+            const controller = operation.controller;
             exportAbortRef.current = controller;
+            setBusy(true);
+            const initialProgress: GifFolderRestoreProgress = {
+                completed: 0,
+                total: files.length,
+                phase: "preparing",
+            };
+            setRestoreProgress(initialProgress);
+            updateGifVaultOperation(operation.id, { restoreProgress: initialProgress });
             try {
+                const savedChannelId =
+                    (await getAccountScopedData<string>(
+                        RESTORE_CHANNEL_KEY,
+                        RESTORE_CHANNEL_KEY,
+                    )).value ?? "";
+                const channelId = await askForGifRestoreChannel(savedChannelId);
+                if (!channelId) {
+                    setRestoreProgress(undefined);
+                    showToast({
+                        text: "A Discord upload channel is required. Use /uploadgifshere or enter a valid channel ID.",
+                        variant: "critical",
+                    });
+                    return;
+                }
+                await setAccountScopedData(RESTORE_CHANNEL_KEY, channelId);
+
                 const uploaded = await uploadGifFilesToChannel(
                     channelId,
                     files.map(file => ({
@@ -223,12 +327,15 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                         name: file.name.replace(/\.[^.]+$/, ""),
                     })),
                     controller.signal,
-                    completed =>
-                        setRestoreProgress({
+                    completed => {
+                        const progress = {
                             completed,
                             total: files.length,
                             phase: "uploading",
-                        }),
+                        } as GifFolderRestoreProgress;
+                        setRestoreProgress(progress);
+                        updateGifVaultOperation(operation.id, { restoreProgress: progress });
+                    },
                 );
                 const favoriteGifs: Record<string, Record<string, unknown>> = {};
                 for (const upload of uploaded) {
@@ -243,7 +350,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                         height: positiveDimensionOr32(upload.height),
                     };
                 }
-                const added = await importGifVaultBackupData({
+                const importResult = await importGifVaultBackupData({
                     version: BACKUP_VERSION,
                     favoriteGifs,
                     library: EMPTY_LIBRARY,
@@ -254,7 +361,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     phase: "complete",
                 });
                 showToast({
-                    text: `GIFs restored. Added ${added} favorite GIF${added === 1 ? "" : "s"}.`,
+                    text: `GIFs restored. Added ${importResult.added}, repaired ${importResult.merged}, found ${importResult.existing} existing.`,
                     variant: "success",
                 });
             } catch (error) {
@@ -267,25 +374,44 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             } finally {
                 exportAbortRef.current = null;
                 if (gifExportAbortController === controller) gifExportAbortController = null;
+                finishGifVaultOperation(operation.id);
+                setBusy(false);
             }
         }
 
         async function downloadAllGifs() {
-            updateGifExportStatus({ completed: 0, total: 0, phase: "preparing" }, true);
-            const controller = new AbortController();
+            const initialProgress: GifFolderExportProgress = {
+                completed: 0,
+                total: 0,
+                phase: "preparing",
+            };
+            updateGifExportStatus(initialProgress, true);
+            const operation = startGifVaultOperation("export");
+            if (!operation) {
+                updateGifExportStatus(undefined, false);
+                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                return;
+            }
+            const controller = operation.controller;
             gifExportAbortController = controller;
             exportAbortRef.current = gifExportAbortController;
+            updateGifVaultOperation(operation.id, { exportProgress: initialProgress });
+            let folderToken: string | undefined;
             try {
                 if (Native) {
-                    const folderPath = await Native.selectFolder();
+                    const folderPath = await Native.selectFolder("export");
                     if (!folderPath) {
                         updateGifExportStatus(undefined, false);
                         return;
                     }
+                    folderToken = folderPath;
                     const failedCount = await exportFavoriteGifsToNativeFolder(
-                        folderPath,
+                        folderToken,
                         controller.signal,
-                        progress => updateGifExportStatus(progress, true),
+                        progress => {
+                            updateGifExportStatus(progress, true);
+                            updateGifVaultOperation(operation.id, { exportProgress: progress });
+                        },
                     );
                     updateGifExportStatus(
                         {
@@ -325,7 +451,10 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 const failedCount = await exportFavoriteGifsToFolder(
                     directory,
                     controller.signal,
-                    progress => updateGifExportStatus(progress, true),
+                    progress => {
+                        updateGifExportStatus(progress, true);
+                        updateGifVaultOperation(operation.id, { exportProgress: progress });
+                    },
                 );
                 updateGifExportStatus(
                     {
@@ -374,7 +503,10 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     });
                 }
             } finally {
+                if (Native && folderToken)
+                    Native.revokeFolder(folderToken);
                 exportAbortRef.current = null;
+                finishGifVaultOperation(operation.id);
                 setBusy(false);
             }
         }
@@ -386,10 +518,16 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
 
             setExportProgress(undefined);
             setBusy(true);
+            const operation = startGifVaultOperation("import");
+            if (!operation) {
+                setBusy(false);
+                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                return;
+            }
             try {
-                const count = await importGifVaultBackup(file);
+                const result = await importGifVaultBackup(file);
                 showToast({
-                    text: `GIF Vault backup imported. Added ${count} favorite GIF${count === 1 ? "" : "s"} where missing.`,
+                    text: `GIF Vault backup imported. Added ${result.added}, repaired ${result.merged}, found ${result.existing} existing.`,
                     variant: "success",
                 });
             } catch (error) {
@@ -399,6 +537,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     variant: "critical",
                 });
             } finally {
+                finishGifVaultOperation(operation.id);
                 setBusy(false);
             }
         }
@@ -438,6 +577,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                         ref={restoreInputRef}
                         type="file"
                         accept=".json,.gif,.avif,.webp,.jpg,.jpeg,.png,.mp4,.webm"
+                        multiple
                         hidden
                         onChange={event => void restoreFromSelectedFiles(event.currentTarget)}
                     />
@@ -469,7 +609,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                             exportProgress.phase === "manifest") && (
                             <Button
                                 variant="secondary"
-                                onClick={() => gifExportAbortController?.abort()}
+                                onClick={() => cancelGifVaultOperation()}
                             >
                                 Cancel
                             </Button>
@@ -502,7 +642,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                             restoreProgress.phase === "importing") && (
                             <Button
                                 variant="secondary"
-                                onClick={() => exportAbortRef.current?.abort()}
+                                onClick={() => cancelGifVaultOperation()}
                             >
                                 Cancel
                             </Button>

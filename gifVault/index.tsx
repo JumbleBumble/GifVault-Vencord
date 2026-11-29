@@ -7,16 +7,40 @@
 import "./styles.css";
 
 import { ApplicationCommandInputType, sendBotMessage } from "@api/Commands";
-import * as DataStore from "@api/DataStore";
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import definePlugin, { OptionType } from "@utils/types";
-import { openModal, SelectedChannelStore } from "@webpack/common";
+import {
+    Menu,
+    openModal,
+    SelectedChannelStore,
+    showToast,
+    UserSettingsActionCreators,
+} from "@webpack/common";
 
 import { GifVaultBackupSettings } from "./components/GifVaultBackupSettings";
 import { SafeGifVaultModal } from "./components/GifVaultModal";
-import { DEFAULT_OPEN_KEYBIND, RESTORE_CHANNEL_KEY } from "./data/types";
+import {
+    cacheGifVaultFolders,
+    getCachedGifVaultFolders,
+    getFavoriteIdentityUrl,
+    getNativeFavoriteMap,
+    isRecord,
+    normalizeGifFavoriteKey,
+    readLibraryData,
+} from "./data/gifData";
+import { DATA_KEY, DEFAULT_OPEN_KEYBIND, RESTORE_CHANNEL_KEY } from "./data/types";
+import { logger } from "./logger";
+import {
+    getAccountScopedData,
+    getCurrentGifVaultAccountId,
+    isGifVaultAccountCurrent,
+    setAccountScopedData,
+    updateAccountScopedData,
+} from "./services/accountStorage";
+import { cancelAndFinishGifVaultOperation, getGifVaultOperation } from "./services/operationManager";
 
 const author = { name: "Jumble", id: 1135976262234542233n };
 
@@ -72,6 +96,11 @@ function getKeybindModifiers(value: string) {
     }
 
     if (!key || ["ctrl", "control", "alt", "shift", "meta", "cmd", "command"].includes(key)) return;
+    const isNamedKey =
+        /^(?:f(?:[1-9]|1\d|2\d))$/.test(key) ||
+        ["enter", "tab", "home", "end", "pageup", "pagedown", "insert", "delete", "backspace"].includes(key);
+    if (!key.match(/^[a-z0-9]$/i) && !isNamedKey) return;
+    if (!modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.meta) return;
     return { ...modifiers, key };
 }
 
@@ -94,12 +123,226 @@ function onKeydown(event: KeyboardEvent) {
     openGifVault();
 }
 
+let gifVaultModalOpen = false;
+
 function openGifVault() {
     const channelId = SelectedChannelStore.getChannelId();
     if (!channelId) return;
+    if (gifVaultModalOpen) return;
 
-    openModal(modalProps => <SafeGifVaultModal channelId={channelId} modalProps={modalProps} />);
+    gifVaultModalOpen = true;
+    try {
+        openModal(
+            modalProps => (
+                <SafeGifVaultModal channelId={channelId} modalProps={modalProps} />
+            ),
+            {
+                modalKey: "GifVault",
+                onCloseCallback: () => {
+                    gifVaultModalOpen = false;
+                },
+            },
+        );
+    } catch (error) {
+        gifVaultModalOpen = false;
+        throw error;
+    }
 }
+
+function isGifLikeUrl(value: unknown): boolean {
+    if (typeof value !== "string") return false;
+    try {
+        return /\.(?:gif|gifv|webp|mp4|webm)$/i.test(new URL(value).pathname);
+    } catch {
+        return false;
+    }
+}
+
+async function addGifToFolder({
+    gifUrl,
+    folder,
+    contentType,
+    width,
+    height,
+}: {
+    gifUrl: string;
+    folder: string;
+    contentType?: string;
+    width?: number;
+    height?: number;
+}) {
+    const accountId = getCurrentGifVaultAccountId();
+    if (!accountId)
+        throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
+    let favoritedForThisAction = false;
+    try {
+        const favoriteUrl = normalizeGifFavoriteKey(gifUrl);
+        if (!favoriteUrl) throw new Error("The selected GIF URL is invalid.");
+
+        let gifKey = Object.entries(getNativeFavoriteMap()).find(
+            ([key, value]) => isRecord(value) && getFavoriteIdentityUrl(key, value) === favoriteUrl,
+        )?.[0];
+        if (!gifKey) {
+            if (!isGifVaultAccountCurrent(accountId))
+                throw new Error("The Discord account changed. Try again.");
+            await UserSettingsActionCreators.FrecencyUserSettingsActionCreators.updateAsync(
+                "favoriteGifs",
+                current => {
+                    if (!isRecord(current))
+                        throw new Error("Discord's favorite GIF settings are unavailable.");
+
+                    const gifs = isRecord(current.gifs) ? current.gifs : {};
+                    current.gifs = gifs;
+                    const existing = Object.entries(gifs).find(
+                        ([key, value]) =>
+                            isRecord(value) &&
+                            getFavoriteIdentityUrl(key, value) === favoriteUrl,
+                    );
+                    if (existing) {
+                        gifKey = existing[0];
+                        return;
+                    }
+
+                    let nextOrder = -1;
+                    for (const value of Object.values(gifs)) {
+                        if (isRecord(value) && typeof value.order === "number")
+                            nextOrder = Math.max(nextOrder, value.order);
+                    }
+                    gifKey = favoriteUrl;
+                    gifs[gifKey] = {
+                        format: /^video\//i.test(contentType ?? "") ? 2 : 1,
+                        src: gifUrl,
+                        url: favoriteUrl,
+                        width: width ?? 32,
+                        height: height ?? 32,
+                        order: nextOrder + 1,
+                    };
+                },
+                0,
+                (error: unknown) => {
+                    logger.error("Discord failed to save a GIF Vault favorite", error);
+                    showToast({
+                        text: "The GIF was added locally, but Discord could not save the favorite. Its folder assignment may already be saved.",
+                        variant: "critical",
+                    });
+                },
+            );
+            favoritedForThisAction = true;
+        }
+
+        gifKey ??= favoriteUrl;
+        const resolvedGifKey = gifKey;
+        if (!resolvedGifKey)
+            throw new Error("The GIF favorite could not be identified.");
+        if (!isGifVaultAccountCurrent(accountId))
+            throw new Error("The Discord account changed. Try again.");
+        const library = readLibraryData(
+            (await getAccountScopedData<unknown>(DATA_KEY, DATA_KEY, accountId)).value,
+        );
+        if (!library.folders.includes(folder))
+            throw new Error("The selected GIF Vault folder no longer exists.");
+
+        const assignments = { ...library.assignments };
+        assignments[resolvedGifKey] = [...new Set([...(assignments[resolvedGifKey] ?? []), folder])];
+        await updateAccountScopedData(
+            DATA_KEY,
+            old => {
+                const latest = readLibraryData(old);
+                const latestAssignments = { ...latest.assignments };
+                latestAssignments[resolvedGifKey] = [...new Set([...(latestAssignments[resolvedGifKey] ?? []), folder])];
+                return { ...latest, assignments: latestAssignments };
+            },
+            accountId,
+        );
+        showToast({
+            text: `Added GIF to ${folder}.`,
+            variant: "success",
+        });
+    } catch (error) {
+        logger.error("Failed to add a GIF to a GIF Vault folder", error);
+        showToast({
+            text: favoritedForThisAction
+                ? "The GIF was favorited, but could not be added to that folder. Check the Vencord console for details."
+                : "Failed to add the GIF to that folder. Check the Vencord console for details.",
+            variant: "critical",
+        });
+    }
+}
+
+const patchGifContextMenu: NavContextMenuPatchCallback = (
+    children,
+    props: {
+        target?: HTMLElement & { currentSrc?: string; src?: string; };
+        src?: string;
+        favoriteableType?: string;
+        favoriteableId?: string;
+        itemHref?: string;
+        itemSrc?: string;
+        mediaItem?: {
+            url?: string;
+            src?: string;
+            contentType?: string;
+            width?: number;
+            height?: number;
+        };
+    } = {},
+) => {
+    const {
+        target,
+        favoriteableType,
+        favoriteableId,
+        itemHref,
+        itemSrc,
+        mediaItem,
+        src,
+    } = props ?? {};
+    const gifUrl = [
+        src,
+        itemSrc,
+        itemHref,
+        mediaItem?.url,
+        mediaItem?.src,
+        favoriteableId,
+        target?.currentSrc,
+        target?.src,
+    ].find((value): value is string =>
+        typeof value === "string" && !!normalizeGifFavoriteKey(value),
+    );
+    const isGifLike =
+        favoriteableType === "gif" ||
+        target?.dataset.type === "gif" ||
+        /^(?:image\/(?:gif|webp)|video\/(?:mp4|webm))$/i.test(mediaItem?.contentType ?? "") ||
+        isGifLikeUrl(gifUrl);
+    if (!gifUrl || !isGifLike) return;
+
+    const folders = getCachedGifVaultFolders();
+    if (!folders.length) return;
+
+    children.push(
+        <Menu.MenuItem
+            id="vc-gif-vault-context-menu"
+            key="vc-gif-vault-context-menu"
+            label="Add to GIF Vault"
+        >
+            {folders.map(folder => (
+                <Menu.MenuItem
+                    id={`vc-gif-vault-folder-${folder}`}
+                    key={folder}
+                    label={folder}
+                    action={() =>
+                        void addGifToFolder({
+                            gifUrl,
+                            folder,
+                            contentType: mediaItem?.contentType,
+                            width: mediaItem?.width,
+                            height: mediaItem?.height,
+                        })
+                    }
+                />
+            ))}
+        </Menu.MenuItem>,
+    );
+};
 
 export default definePlugin({
     name: "GifVault",
@@ -114,22 +357,54 @@ export default definePlugin({
             description: "Set this channel as the GIF Vault folder restore upload channel.",
             inputType: ApplicationCommandInputType.BUILT_IN,
             options: [],
-            execute(_args, ctx) {
-                void DataStore.set(RESTORE_CHANNEL_KEY, ctx.channel.id);
-                sendBotMessage(ctx.channel.id, {
-                    content:
-                        "GIF Vault will upload restored GIF files to this channel. Do not delete this channel or server while folder restore is running.",
-                });
+            async execute(_args, ctx) {
+                const accountId = getCurrentGifVaultAccountId();
+                if (!accountId) {
+                    sendBotMessage(ctx.channel.id, {
+                        content: "GIF Vault could not identify the current Discord account.",
+                    });
+                    return;
+                }
+                try {
+                    await setAccountScopedData(RESTORE_CHANNEL_KEY, ctx.channel.id, accountId);
+                    if (!isGifVaultAccountCurrent(accountId)) {
+                        sendBotMessage(ctx.channel.id, {
+                            content: "The Discord account changed before GIF Vault could confirm this channel.",
+                        });
+                        return;
+                    }
+                    sendBotMessage(ctx.channel.id, {
+                        content:
+                            "GIF Vault will upload restored GIF files to this channel. Do not delete this channel or server while folder restore is running.",
+                    });
+                } catch (error) {
+                    logger.error("Failed to persist GIF Vault restore channel", error);
+                    sendBotMessage(ctx.channel.id, {
+                        content: "GIF Vault could not save this restore channel. Try the command again.",
+                    });
+                }
             },
         },
     ],
 
     start() {
         document.addEventListener("keydown", onKeydown);
+        getAccountScopedData<unknown>(DATA_KEY, DATA_KEY)
+            .then(({ value }) => cacheGifVaultFolders(readLibraryData(value).folders))
+            .catch(error => logger.error("Failed to load GIF Vault folders", error));
     },
 
     stop() {
         document.removeEventListener("keydown", onKeydown);
+        const operation = getGifVaultOperation();
+        if (operation) cancelAndFinishGifVaultOperation(operation.id);
+    },
+
+    contextMenus: {
+        "expression-picker": patchGifContextMenu,
+        "image-context": patchGifContextMenu,
+        "gif-picker": patchGifContextMenu,
+        message: patchGifContextMenu,
     },
 
     patches: [
