@@ -31,6 +31,7 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - Search GIF favorites by custom title or source URL.
 - Sort by title in either direction or by newest/oldest favorite.
 - Choose compact or large GIF tiles for your preferred viewing size.
+- Right-click GIFs in supported Discord contexts and use **Add to GIF Vault** to favorite and assign a GIF directly to one of your folders.
 - Fully maximizable GifVault window to make selecting, organizing and sorting your GIFs easier.
 - GIF previews automatically try alternate source URLs and show an unavailable state when a preview cannot be loaded.
 
