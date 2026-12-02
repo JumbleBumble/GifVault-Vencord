@@ -14,6 +14,8 @@ export interface GifVaultOperationState {
     kind: GifVaultOperationKind;
     accountId: string;
     controller: AbortController;
+    cancelRequested: boolean;
+    finalizing: boolean;
     exportProgress?: GifFolderExportProgress;
     restoreProgress?: GifFolderRestoreProgress;
 }
@@ -41,11 +43,8 @@ export function getGifVaultOperation() {
 export function startGifVaultOperation(
     kind: GifVaultOperationKind,
 ): GifVaultOperationState | undefined {
-    if (activeOperation && !isGifVaultAccountCurrent(activeOperation.accountId)) {
-        activeOperation.controller.abort();
-        activeOperation = undefined;
-        publish();
-    }
+    if (activeOperation) return;
+    reconcileGifVaultOperationAccount();
     if (activeOperation) return;
     const accountId = getCurrentGifVaultAccountId();
     if (!accountId) return;
@@ -55,6 +54,8 @@ export function startGifVaultOperation(
         kind,
         accountId,
         controller: new AbortController(),
+        cancelRequested: false,
+        finalizing: false,
     };
     publish();
     return activeOperation;
@@ -82,15 +83,47 @@ export function isGifVaultOperationCurrent(id: number) {
 
 export function cancelGifVaultOperation(id?: number) {
     if (!activeOperation || (id !== undefined && activeOperation.id !== id)) return false;
-    activeOperation.controller.abort();
+    activeOperation.cancelRequested = true;
+    if (!activeOperation.finalizing)
+        activeOperation.controller.abort();
+    publish();
     return true;
 }
 
 export function cancelAndFinishGifVaultOperation(id?: number) {
     if (!activeOperation || (id !== undefined && activeOperation.id !== id)) return false;
     activeOperation.controller.abort();
+    activeOperation.cancelRequested = true;
     activeOperation = undefined;
     publish();
+    return true;
+}
+
+export function markGifVaultOperationFinalizing(id: number) {
+    if (!activeOperation || activeOperation.id !== id) return false;
+    activeOperation.finalizing = true;
+    if (activeOperation.cancelRequested)
+        publish();
+    return true;
+}
+
+export function isGifVaultOperationCancelRequested(id: number) {
+    return !!activeOperation &&
+        activeOperation.id === id &&
+        activeOperation.cancelRequested;
+}
+
+export function reconcileGifVaultOperationAccount() {
+    if (
+        activeOperation &&
+        !isGifVaultAccountCurrent(activeOperation.accountId)
+    ) {
+        activeOperation.cancelRequested = true;
+        if (!activeOperation.finalizing)
+            activeOperation.controller.abort();
+        publish();
+        return false;
+    }
     return true;
 }
 

@@ -69,27 +69,80 @@ export async function readResponseBlobWithGifTimeout(
     timeoutMilliseconds = 60_000,
 ) {
     throwIfGifOperationAborted(signal);
+    const timeoutError = new DOMException("The GIF Vault response timed out.", "TimeoutError");
     const controller = new AbortController();
-    const abortFromCaller = () => controller.abort(signal.reason);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const cancelReader = (reason: unknown) => {
+        void reader?.cancel(reason).catch(() => {});
+    };
+    const abortFromCaller = () => {
+        controller.abort(signal.reason);
+        cancelReader(signal.reason);
+    };
+    const timeoutAbort = () => {
+        controller.abort(timeoutError);
+        cancelReader(timeoutError);
+    };
     signal.addEventListener("abort", abortFromCaller, { once: true });
-    const timeout = window.setTimeout(
-        () => controller.abort(new DOMException("The GIF Vault response timed out.", "TimeoutError")),
-        timeoutMilliseconds,
-    );
+    const timeout = window.setTimeout(timeoutAbort, timeoutMilliseconds);
     try {
-        if (typeof response.body?.cancel !== "function")
-            return await response.blob();
-        return await Promise.race([
-            response.blob(),
-            new Promise<never>((_, reject) => {
-                controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
-                    once: true,
-                });
-            }),
-        ]);
+        if (!response.body || typeof response.body.getReader !== "function") {
+            const blobPromise = response.blob();
+            const abortPromise = new Promise<never>((_, reject) => {
+                const rejectAborted = () => reject(controller.signal.reason);
+                if (controller.signal.aborted)
+                    rejectAborted();
+                else
+                    controller.signal.addEventListener("abort", rejectAborted, { once: true });
+            });
+            return await Promise.race([blobPromise, abortPromise]);
+        }
+
+        reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        const readPromise = (async () => {
+            while (true) {
+                throwIfGifOperationAborted(signal);
+                if (controller.signal.aborted)
+                    throw controller.signal.reason;
+                const { done, value } = await reader!.read();
+                if (done) break;
+                if (value) {
+                    chunks.push(value);
+                    size += value.byteLength;
+                }
+            }
+            const bytes = new Uint8Array(size);
+            let offset = 0;
+            for (const chunk of chunks) {
+                bytes.set(chunk, offset);
+                offset += chunk.byteLength;
+            }
+            return new Blob([bytes], { type: response.headers.get("content-type") ?? response.type });
+        })();
+        const abortPromise = new Promise<never>((_, reject) => {
+            const rejectAborted = () => reject(controller.signal.reason);
+            if (controller.signal.aborted)
+                rejectAborted();
+            else
+                controller.signal.addEventListener("abort", rejectAborted, { once: true });
+        });
+        return await Promise.race([readPromise, abortPromise]);
     } finally {
         window.clearTimeout(timeout);
         signal.removeEventListener("abort", abortFromCaller);
+        try {
+            reader?.releaseLock();
+        } catch { }
+    }
+}
+
+export async function cancelGifResponseBody(response: Response) {
+    if (typeof response.body?.cancel === "function") {
+        try {
+            await response.body.cancel();
+        } catch { }
     }
 }
 
@@ -140,8 +193,7 @@ export async function fetchGifWithRetry(
             const response = await fetchWithGifTimeout(url, signal, timeoutMilliseconds, init);
             if (!isTemporaryHttpStatus(response.status) || attempt === maxAttempts - 1)
                 return response;
-            if (typeof response.body?.cancel === "function")
-                await response.body.cancel();
+            await cancelGifResponseBody(response);
             await waitForGifOperation(
                 signal,
                 getRetryAfterMilliseconds(response, 500 * 2 ** attempt) + Math.floor(Math.random() * 250),

@@ -20,6 +20,7 @@ import {
     UserSettingsActionCreators,
 } from "@webpack/common";
 
+import { closeGifVaultRestoreDialogs } from "./components/GifRestoreDialogs";
 import { GifVaultBackupSettings } from "./components/GifVaultBackupSettings";
 import { SafeGifVaultModal } from "./components/GifVaultModal";
 import {
@@ -29,6 +30,7 @@ import {
     getNativeFavoriteMap,
     isRecord,
     normalizeGifFavoriteKey,
+    positiveDimensionOr32,
     readLibraryData,
 } from "./data/gifData";
 import { DATA_KEY, DEFAULT_OPEN_KEYBIND, RESTORE_CHANNEL_KEY } from "./data/types";
@@ -40,7 +42,13 @@ import {
     setAccountScopedData,
     updateAccountScopedData,
 } from "./services/accountStorage";
-import { cancelAndFinishGifVaultOperation, getGifVaultOperation } from "./services/operationManager";
+import {
+    setLibraryGifFolders,
+} from "./services/libraryMutations";
+import {
+    cancelGifVaultOperation,
+    getGifVaultOperation,
+} from "./services/operationManager";
 
 const author = { name: "Jumble", id: 1135976262234542233n };
 
@@ -55,11 +63,8 @@ const settings = definePluginSettings({
 });
 
 function getKeybindModifiers(value: string) {
-    const parts = value
-        .split("+")
-        .map(part => part.trim().toLocaleLowerCase())
-        .filter(Boolean);
-    if (!parts.length) return;
+    const parts = value.split("+").map(part => part.trim().toLocaleLowerCase());
+    if (!parts.length || parts.some(part => !part)) return;
 
     const modifiers = {
         ctrl: false,
@@ -97,7 +102,7 @@ function getKeybindModifiers(value: string) {
 
     if (!key || ["ctrl", "control", "alt", "shift", "meta", "cmd", "command"].includes(key)) return;
     const isNamedKey =
-        /^(?:f(?:[1-9]|1\d|2\d))$/.test(key) ||
+        /^(?:f(?:[1-9]|1\d|2[0-4]))$/.test(key) ||
         ["enter", "tab", "home", "end", "pageup", "pagedown", "insert", "delete", "backspace"].includes(key);
     if (!key.match(/^[a-z0-9]$/i) && !isNamedKey) return;
     if (!modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.meta) return;
@@ -158,6 +163,22 @@ function isGifLikeUrl(value: unknown): boolean {
     }
 }
 
+function getGifFavoriteFormat(contentType: string | undefined, gifUrl: string) {
+    if (/^video\//i.test(contentType ?? "")) return 2;
+    if (!contentType && /\.(?:gifv|mp4|webm)$/i.test(new URL(gifUrl).pathname))
+        return 2;
+    return 1;
+}
+
+function getNextFavoriteOrder(favorites: Record<string, unknown>) {
+    let nextOrder = -1;
+    for (const value of Object.values(favorites)) {
+        if (isRecord(value) && typeof value.order === "number" && Number.isFinite(value.order))
+            nextOrder = Math.max(nextOrder, value.order);
+    }
+    return nextOrder + 1;
+}
+
 async function addGifToFolder({
     gifUrl,
     folder,
@@ -188,6 +209,8 @@ async function addGifToFolder({
             await UserSettingsActionCreators.FrecencyUserSettingsActionCreators.updateAsync(
                 "favoriteGifs",
                 current => {
+                    if (!isGifVaultAccountCurrent(accountId))
+                        throw new DOMException("The Discord account changed.", "AbortError");
                     if (!isRecord(current))
                         throw new Error("Discord's favorite GIF settings are unavailable.");
 
@@ -203,19 +226,14 @@ async function addGifToFolder({
                         return;
                     }
 
-                    let nextOrder = -1;
-                    for (const value of Object.values(gifs)) {
-                        if (isRecord(value) && typeof value.order === "number")
-                            nextOrder = Math.max(nextOrder, value.order);
-                    }
                     gifKey = favoriteUrl;
                     gifs[gifKey] = {
-                        format: /^video\//i.test(contentType ?? "") ? 2 : 1,
+                        format: getGifFavoriteFormat(contentType, gifUrl),
                         src: gifUrl,
                         url: favoriteUrl,
-                        width: width ?? 32,
-                        height: height ?? 32,
-                        order: nextOrder + 1,
+                        width: positiveDimensionOr32(width),
+                        height: positiveDimensionOr32(height),
+                        order: getNextFavoriteOrder(gifs),
                     };
                 },
                 0,
@@ -248,9 +266,11 @@ async function addGifToFolder({
             DATA_KEY,
             old => {
                 const latest = readLibraryData(old);
-                const latestAssignments = { ...latest.assignments };
-                latestAssignments[resolvedGifKey] = [...new Set([...(latestAssignments[resolvedGifKey] ?? []), folder])];
-                return { ...latest, assignments: latestAssignments };
+                const folders = [...new Set([
+                    ...(latest.assignments[resolvedGifKey] ?? []),
+                    folder,
+                ])];
+                return setLibraryGifFolders(latest, resolvedGifKey, folders);
             },
             accountId,
         );
@@ -397,7 +417,8 @@ export default definePlugin({
     stop() {
         document.removeEventListener("keydown", onKeydown);
         const operation = getGifVaultOperation();
-        if (operation) cancelAndFinishGifVaultOperation(operation.id);
+        if (operation) cancelGifVaultOperation(operation.id);
+        closeGifVaultRestoreDialogs();
     },
 
     contextMenus: {

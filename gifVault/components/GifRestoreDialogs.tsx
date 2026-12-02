@@ -8,23 +8,40 @@ import { Paragraph } from "@components/Paragraph";
 import { RenderModalProps } from "@vencord/discord-types";
 import {
     ChannelStore,
+    closeModal,
     ConfirmModal,
     Modal,
     openModal,
-    PermissionStore,
-    PermissionsBits,
     TextInput,
     useState,
 } from "@webpack/common";
 
-export function askAboutExpiredGifUploads() {
+import { getGifRestoreDestinationError } from "../services/restore";
+
+const ownedGifVaultDialogs = new Map<string, { key: string; accountId?: string }>();
+
+function registerGifVaultDialog(key: string, accountId?: string) {
+    ownedGifVaultDialogs.set(key, { key, accountId });
+}
+
+export function closeGifVaultRestoreDialogs() {
+    for (const [key, owned] of ownedGifVaultDialogs) {
+        closeModal(owned.key);
+        ownedGifVaultDialogs.delete(key);
+    }
+}
+
+export function askAboutExpiredGifUploads(accountId?: string) {
     return new Promise<boolean>(resolve => {
         let settled = false;
         const settle = (value: boolean) => {
             if (settled) return;
             settled = true;
+            ownedGifVaultDialogs.delete(modalKey);
             resolve(value);
         };
+        const modalKey = `GifVault-restore-expired-links-${accountId ?? "unknown"}`;
+        registerGifVaultDialog(modalKey, accountId);
         openModal(modalProps => (
             <ConfirmModal
                 {...modalProps}
@@ -35,29 +52,57 @@ export function askAboutExpiredGifUploads() {
                 onConfirm={() => settle(true)}
                 onCloseCallback={() => settle(false)}
             />
-        ), { modalKey: "GifVault-restore-expired-links" });
+        ), { modalKey, onCloseCallback: () => settle(false) });
     });
 }
 
-export function askAboutIndeterminateGifUpload(filename: string) {
+export function askAboutIndeterminateGifUpload(filename: string, accountId?: string) {
     return new Promise<boolean>(resolve => {
         let settled = false;
         const settle = (value: boolean) => {
             if (settled) return;
             settled = true;
+            ownedGifVaultDialogs.delete(modalKey);
             resolve(value);
         };
+        const modalKey = `GifVault-restore-indeterminate-upload-${accountId ?? "unknown"}-${Date.now()}`;
+        registerGifVaultDialog(modalKey, accountId);
         openModal(modalProps => (
             <ConfirmModal
                 {...modalProps}
                 title="Could not verify GIF source"
-                subtitle={`GIF Vault couldn't verify "${filename}" because of CORS or a network issue. Upload the local file anyway? If the original is still available, this could create a duplicate favorite.`}
+                subtitle={`GIF Vault couldn't verify "${filename}" because of CORS or a network issue. Uploading creates a real Discord message visible to people in the destination, and the attachment must remain accessible. If the original is still available, this could create a duplicate favorite.`}
                 confirmText="Upload local file"
                 cancelText="Skip this GIF"
                 onConfirm={() => settle(true)}
                 onCloseCallback={() => settle(false)}
             />
-        ), { modalKey: "GifVault-restore-indeterminate-upload" });
+        ), { modalKey, onCloseCallback: () => settle(false) });
+    });
+}
+
+export function askAboutUnresolvedGifUpload(filename: string, accountId?: string) {
+    return new Promise<boolean>(resolve => {
+        let settled = false;
+        const settle = (value: boolean) => {
+            if (settled) return;
+            settled = true;
+            ownedGifVaultDialogs.delete(modalKey);
+            resolve(value);
+        };
+        const modalKey = `GifVault-restore-unresolved-upload-${accountId ?? "unknown"}-${Date.now()}`;
+        registerGifVaultDialog(modalKey, accountId);
+        openModal(modalProps => (
+            <ConfirmModal
+                {...modalProps}
+                title="A previous upload may already exist"
+                subtitle={`GIF Vault could not confirm whether the previous upload for "${filename}" created a Discord message. Retrying may create a duplicate message and favorite. Continue only if you accept that risk.`}
+                confirmText="Retry upload"
+                cancelText="Leave unresolved"
+                onConfirm={() => settle(true)}
+                onCloseCallback={() => settle(false)}
+            />
+        ), { modalKey, onCloseCallback: () => settle(false) });
     });
 }
 
@@ -76,21 +121,11 @@ function GifRestoreChannelModal({
 
     const validChannelId = /^\d{17,20}$/.test(channelId.trim());
     const channel = validChannelId ? ChannelStore.getChannel(channelId.trim()) : undefined;
-    const isPrivateChannel =
-        !!channel &&
-        (typeof channel.isPrivate === "function"
-            ? channel.isPrivate()
-            : !channel.guild_id);
-    const canSend =
-        !!channel &&
-        (isPrivateChannel ||
-            (typeof channel.guild_id === "string" &&
-                PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)));
-    const canAttach =
-        !!channel &&
-        (isPrivateChannel ||
-            (typeof channel.guild_id === "string" &&
-                PermissionStore.can(PermissionsBits.ATTACH_FILES, channel)));
+    const destinationError =
+        channel && validChannelId
+            ? getGifRestoreDestinationError(channelId.trim())
+            : undefined;
+    const canRestore = !!channel && !destinationError;
 
     return (
         <Modal
@@ -106,7 +141,7 @@ function GifRestoreChannelModal({
                     text: "Proceed with restore",
                     variant: "primary",
                     onClick: () => onProceed(channelId.trim()),
-                    disabled: !channel || !canSend || !canAttach,
+                    disabled: !canRestore,
                 },
             ]}
         >
@@ -116,8 +151,9 @@ function GifRestoreChannelModal({
                     (including a bot's DMs, which I'd recommend).
                 </Paragraph>
                 <Paragraph>
-                    GIF Vault will send restore messages containing each uploaded GIF. Never delete
-                    the server or channel, and avoid deleting or changing these uploaded messages.
+                    GIF Vault creates real Discord messages containing uploaded files. They are
+                    visible to destination participants, and attachments must remain accessible.
+                    Never delete the server, channel, or restore messages.
                 </Paragraph>
                 <Paragraph>
                     You can use <code>/uploadgifshere</code> in a channel first instead of entering
@@ -139,25 +175,23 @@ function GifRestoreChannelModal({
                         access it.
                     </Paragraph>
                 )}
-                {channel && (!canSend || !canAttach) && (
-                    <Paragraph>
-                        GIF Vault cannot send attachments in this channel. Discord is missing send
-                        or attach-files permission.
-                    </Paragraph>
-                )}
+                {channel && destinationError && <Paragraph>{destinationError}</Paragraph>}
             </div>
         </Modal>
     );
 }
 
-export function askForGifRestoreChannel(initialChannelId: string) {
+export function askForGifRestoreChannel(initialChannelId: string, accountId?: string) {
     return new Promise<string | undefined>(resolve => {
         let settled = false;
+        const modalKey = `GifVault-restore-channel-${accountId ?? "unknown"}-${Date.now()}`;
         const settle = (channelId: string | undefined) => {
             if (settled) return;
             settled = true;
+            ownedGifVaultDialogs.delete(modalKey);
             resolve(channelId);
         };
+        registerGifVaultDialog(modalKey, accountId);
         openModal(modalProps => (
             <GifRestoreChannelModal
                 modalProps={modalProps}
@@ -172,7 +206,7 @@ export function askForGifRestoreChannel(initialChannelId: string) {
                 }}
             />
         ), {
-            modalKey: "GifVault-restore-channel",
+            modalKey,
             onCloseCallback: () => settle(undefined),
         });
     });

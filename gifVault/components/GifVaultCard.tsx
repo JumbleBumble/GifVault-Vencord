@@ -6,9 +6,14 @@
 
 import { SearchableSelect, TextInput, useEffect, useState } from "@webpack/common";
 
-import { httpUrl, selectedFolderValue } from "../data/gifData";
+import {
+    getGifPreviewFallbackCandidates,
+    httpUrl,
+    isGifVideoUrl,
+    resolveGifPreviewUrl,
+    selectedFolderValue,
+} from "../data/gifData";
 import { type FavoriteGif, UNFILED } from "../data/types";
-import { logger } from "../logger";
 
 export function GifPreview({
     gif,
@@ -23,33 +28,29 @@ export function GifPreview({
     const [fallbackUrls, setFallbackUrls] = useState<string[]>([]);
     const [fallbackIndex, setFallbackIndex] = useState(-1);
     const [failed, setFailed] = useState(false);
-    const [video, setVideo] = useState(gif.format === 2);
+    const [video, setVideo] = useState(isGifVideoUrl(gif.previewUrl));
     const { format, gifSrc, previewUrl } = gif;
 
     useEffect(() => {
         let cancelled = false;
         setFailed(false);
-        setVideo(format === 2);
+        setVideo(isGifVideoUrl(previewUrl));
         setMediaUrl(previewUrl);
         setFallbackUrls([]);
         setFallbackIndex(-1);
         if (!resolveGifSrc || !gifSrc) {
-            if (format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(previewUrl)) {
+            if (isGifVideoUrl(previewUrl)) {
                 setVideo(true);
             }
             return;
         }
 
-        Promise.resolve()
-            .then(() => gifSrc())
-            .then(value => {
-                const url = httpUrl(value);
-                if (!cancelled && url) {
-                    setMediaUrl(url);
-                    setVideo(format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(url));
-                }
-            })
-            .catch(error => logger.error("Failed to resolve a favorite GIF preview", error));
+        void resolveGifPreviewUrl(gif, () => !cancelled).then(url => {
+            if (url) {
+                setMediaUrl(url);
+                setVideo(isGifVideoUrl(url));
+            }
+        });
 
         return () => {
             cancelled = true;
@@ -58,13 +59,7 @@ export function GifPreview({
 
     function tryFallback() {
         if (fallbackUrls.length === 0) {
-            const candidates = [gif.previewUrl, gif.url].filter(
-                (url, index, urls): url is string =>
-                    typeof url === "string" &&
-                    !!httpUrl(url) &&
-                    httpUrl(url) !== mediaUrl &&
-                    urls.indexOf(url) === index,
-            );
+            const candidates = getGifPreviewFallbackCandidates(gif, mediaUrl);
             if (!candidates.length) {
                 setFailed(true);
                 return;
@@ -72,7 +67,7 @@ export function GifPreview({
             setFallbackUrls(candidates);
             setFallbackIndex(0);
             setMediaUrl(candidates[0]);
-            setVideo(gif.format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(candidates[0]));
+            setVideo(isGifVideoUrl(candidates[0]));
             return;
         }
 
@@ -81,7 +76,7 @@ export function GifPreview({
             setFallbackIndex(nextIndex);
             const nextUrl = fallbackUrls[nextIndex];
             setMediaUrl(nextUrl);
-            setVideo(gif.format === 2 || /\.(?:mp4|webm)(?:$|[?])/i.test(nextUrl));
+            setVideo(isGifVideoUrl(nextUrl));
             return;
         }
         setFailed(true);

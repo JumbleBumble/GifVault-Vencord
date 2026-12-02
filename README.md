@@ -51,11 +51,11 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - **Download all GIFs** also creates a `gif-vault-export.json` manifest alongside the downloaded files, preserving custom titles, folders, assignments, filenames, and export details.
 - Restore GIFs from an exported folder, including links that are still reachable.
 - Re-upload saved media for expired or unavailable GIF links and restore it to Discord favorites with the original organization/folders.
-- Reuse confirmed restore uploads when retrying so interrupted or repeated restores do not unnecessarily create duplicate favorites.
 - Use `/uploadgifshere` to remember a channel for folder restore uploads.
 - Monitor export and restore progress, including download, manifest, link-checking, upload, and import stages.
-- Cancel export or restore operations while they are running.
-- Guard network downloads with timeouts and retries for temporary failures and retry-after responses.
+- Cancel export or restore operations while they are running, while also being able to use discord normally while running.
+- Incremental folder exports reuse verified media files instead of downloading unchanged files again.
+- Repair existing expired favorites using recovered media while preserving their organization.
 
 ## Built for transferable GIF collections
 

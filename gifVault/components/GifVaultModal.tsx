@@ -24,6 +24,7 @@ import {
     useRef,
     UserSettingsActionCreators,
     UserSettingsProtoStore,
+    UserStore,
     useState,
     useStateFromStores,
 } from "@webpack/common";
@@ -38,20 +39,23 @@ import {
     readLibraryData,
 } from "../data/gifData";
 import {
+    ALL,
     DATA_KEY,
     EMPTY_LIBRARY,
-    SORT_KEY,
     type FavoriteGif,
     type GifLibraryData,
     type GifSortOrder,
     type GifTileSize,
+    SORT_KEY,
     TILE_SIZES,
     UNFILED,
 } from "../data/types";
 import { logger } from "../logger";
 import {
+    claimLegacyGifVaultData,
     getAccountScopedData,
     getCurrentGifVaultAccountId,
+    getLegacyGifVaultMigrationStatus,
     isGifVaultAccountCurrent,
     setAccountScopedData,
     updateAccountScopedData,
@@ -59,8 +63,9 @@ import {
 import {
     createLibraryFolder,
     deleteLibraryFolder,
-    removeLibraryGifMetadata,
     reconcileLibraryFavoriteMetadata,
+    recoverLibraryGifMetadata,
+    removeLibraryGifMetadata,
     renameLibraryFolder,
     reorderLibraryFolder,
     setLibraryGifFolders,
@@ -127,17 +132,33 @@ function GifVaultModal({
     const [sendingGif, setSendingGif] = useState(false);
     const sendingGifRef = useRef(false);
     const [saving, setSaving] = useState(false);
+    const [loadAttempt, setLoadAttempt] = useState(0);
+    const [legacyMigrationLabels, setLegacyMigrationLabels] = useState<string[]>([]);
+    const [claimingLegacyData, setClaimingLegacyData] = useState(false);
     const [columns, setColumns] = useState(5);
     const [gridHeight, setGridHeight] = useState(0);
     const gridRef = useRef<HTMLDivElement>(null);
     const vaultRef = useRef<HTMLDivElement>(null);
     const folderDragCleanupRef = useRef<(() => void) | null>(null);
     const accountIdRef = useRef(getCurrentGifVaultAccountId());
+    const libraryRevisionRef = useRef(0);
+    const currentAccountId = useStateFromStores([UserStore], () =>
+        UserStore.getCurrentUser()?.id,
+    );
     const suppressFolderClickRef = useRef(false);
 
     useEffect(() => {
         return () => folderDragCleanupRef.current?.();
     }, []);
+
+    useEffect(() => {
+        if (
+            accountIdRef.current &&
+            currentAccountId &&
+            accountIdRef.current !== currentAccountId
+        )
+            modalProps.onClose();
+    }, [currentAccountId]);
 
     useEffect(() => {
         if (!maximized) return;
@@ -201,8 +222,9 @@ function GifVaultModal({
         Promise.all([
             getAccountScopedData<unknown>(DATA_KEY, DATA_KEY, accountId),
             getAccountScopedData<string>(SORT_KEY, SORT_KEY, accountId),
+            getLegacyGifVaultMigrationStatus(accountId),
         ])
-            .then(([libraryResult, sortResult]) => {
+            .then(([libraryResult, sortResult, migrationStatus]) => {
                 if (cancelled) return;
                 setLibrary(readLibraryData(libraryResult.value));
                 if (
@@ -212,6 +234,7 @@ function GifVaultModal({
                     setSortOrder(sortResult.value);
                 setLoadError(false);
                 setLoaded(true);
+                setLegacyMigrationLabels(migrationStatus.labels);
             })
             .catch(error => {
                 logger.error("Failed to load GIF folder data", error);
@@ -223,13 +246,14 @@ function GifVaultModal({
         return () => {
             cancelled = true;
         };
-    }, []);
+    }, [loadAttempt]);
 
     useEffect(() => {
         if (!loaded) return;
         let cancelled = false;
         const accountId = accountIdRef.current;
         if (!accountId || !isGifVaultAccountCurrent(accountId)) return;
+        const revision = libraryRevisionRef.current;
 
         let reconciledLibrary: GifLibraryData | undefined;
         void (async () => {
@@ -247,6 +271,7 @@ function GifVaultModal({
                 );
                 if (
                     cancelled ||
+                    libraryRevisionRef.current !== revision ||
                     !reconciledLibrary ||
                     !isGifVaultAccountCurrent(accountId)
                 )
@@ -377,6 +402,7 @@ function GifVaultModal({
             });
             return false;
         }
+        const revision = ++libraryRevisionRef.current;
         setSaving(true);
         try {
             let committed: GifLibraryData | undefined;
@@ -389,6 +415,11 @@ function GifVaultModal({
                 accountId,
             );
             if (!committed) throw new Error("GIF Vault library mutation did not commit.");
+            if (
+                libraryRevisionRef.current !== revision ||
+                !isGifVaultAccountCurrent(accountId)
+            )
+                return false;
             cacheGifVaultFolders(committed.folders);
             setLibrary(committed);
             return true;
@@ -399,6 +430,46 @@ function GifVaultModal({
         } finally {
             setSaving(false);
         }
+    }
+
+    function confirmClaimLegacyData() {
+        const accountId = accountIdRef.current;
+        if (!accountId || !isGifVaultAccountCurrent(accountId)) {
+            showToast({
+                text: "The Discord account changed. Close and reopen GIF Vault.",
+                variant: "critical",
+            });
+            return;
+        }
+        void confirmAction({
+            title: "Use existing legacy GIF Vault data for this account?",
+            subtitle: "Only missing account-scoped values will be filled. Existing account data and legacy data will be preserved.",
+            confirmText: "Use legacy data",
+            onConfirm: async () => {
+                setClaimingLegacyData(true);
+                try {
+                    const result = await claimLegacyGifVaultData(accountId);
+                    setLegacyMigrationLabels([]);
+                    showToast({
+                        text: result.migrated.length
+                            ? `Recovered legacy GIF Vault ${result.migrated.join(", ")} for this account.`
+                            : "No missing legacy GIF Vault values needed recovery.",
+                        variant: "success",
+                    });
+                    setLoadAttempt(value => value + 1);
+                } catch (error) {
+                    logger.error("Failed to claim legacy GIF Vault data", error);
+                    showToast({
+                        text: "Legacy GIF Vault data could not be recovered. Existing data was preserved; retry after the account is stable.",
+                        variant: "critical",
+                    });
+                } finally {
+                    setClaimingLegacyData(false);
+                }
+            },
+        }).catch(error => {
+            logger.error("Failed to confirm legacy GIF Vault data recovery", error);
+        });
     }
 
     function rollRandom() {
@@ -426,13 +497,21 @@ function GifVaultModal({
                 return;
             }
             const reply = PendingReplyStore.getPendingReply(channelId);
+            const accountId = accountIdRef.current;
+            if (!accountId || !isGifVaultAccountCurrent(accountId))
+                throw new Error("The Discord account changed.");
+            const gifUrl = await getGifUrl(latestGif);
+            if (!isGifVaultAccountCurrent(accountId))
+                throw new Error("The Discord account changed.");
             await sendMessage(
                 channelId,
-                { content: await getGifUrl(latestGif) },
+                { content: gifUrl },
                 false,
                 MessageActions.getSendMessageOptionsForReply(reply),
             );
-            if (reply) FluxDispatcher.dispatch({ type: "DELETE_PENDING_REPLY", channelId });
+            if (!isGifVaultAccountCurrent(accountId)) return;
+            if (reply && PendingReplyStore.getPendingReply(channelId) === reply)
+                FluxDispatcher.dispatch({ type: "DELETE_PENDING_REPLY", channelId });
             modalProps.onClose();
         } catch (error) {
             logger.error("Failed to send a favorite GIF", error);
@@ -449,16 +528,17 @@ function GifVaultModal({
     async function openFullscreenPreview(gif: FavoriteGif) {
         try {
             const url = await getGifUrl(gif);
+            const video = /\.(?:mp4|webm)(?:$|[?])/i.test(url);
             openMediaModal({
                 items: [
                     {
-                        type: gif.format === 2 ? "VIDEO" : "IMAGE",
+                        type: video ? "VIDEO" : "IMAGE",
                         url,
                         original: url,
                         alt: gif.title,
                         width: gif.width ?? 800,
                         height: gif.height ?? 600,
-                        animated: gif.format === 2,
+                        animated: video,
                     },
                 ],
             });
@@ -492,10 +572,29 @@ function GifVaultModal({
 
     async function removeFavorite(gif: FavoriteGif) {
         setSaving(true);
+        const accountId = accountIdRef.current;
+        if (!accountId || !isGifVaultAccountCurrent(accountId)) {
+            setSaving(false);
+            showToast({ text: "The Discord account changed. Try again.", variant: "critical" });
+            return;
+        }
+        let removedLibrary: GifLibraryData;
+        try {
+            const snapshot = await getAccountScopedData<GifLibraryData>(DATA_KEY, DATA_KEY, accountId);
+            removedLibrary = readLibraryData(snapshot.value);
+        } catch (error) {
+            logger.error("Failed to snapshot GIF Vault metadata before favorite removal", error);
+            setSaving(false);
+            showToast({ text: "Failed to read GIF Vault metadata. Try again.", variant: "critical" });
+            return;
+        }
         try {
             await UserSettingsActionCreators.FrecencyUserSettingsActionCreators.updateAsync(
                 "favoriteGifs",
                 current => {
+                    const pinnedAccountId = accountIdRef.current;
+                    if (!pinnedAccountId || !isGifVaultAccountCurrent(pinnedAccountId))
+                        throw new DOMException("The Discord account changed.", "AbortError");
                     if (!isRecord(current) || !isRecord(current.gifs))
                         throw new Error("Discord's favorite GIF settings are unavailable.");
                     delete current.gifs[gif.key];
@@ -503,9 +602,31 @@ function GifVaultModal({
                 0,
                 (error: unknown) => {
                     logger.error("Discord failed to save a GIF Vault favorite removal", error);
-                    showToast({
-                        text: "Discord could not save the favorite removal. The GIF may return after reconnecting; its GIF Vault metadata was already cleared.",
-                        variant: "critical",
+                    if (!accountId || !isGifVaultAccountCurrent(accountId))
+                        return;
+                    void (async () => {
+                        await updateAccountScopedData(
+                            DATA_KEY,
+                            old => recoverLibraryGifMetadata(
+                                readLibraryData(old),
+                                gif.key,
+                                removeLibraryGifMetadata(removedLibrary, gif.key),
+                                removedLibrary,
+                            ),
+                            accountId,
+                        );
+                        const recovered = await getAccountScopedData<GifLibraryData>(DATA_KEY, DATA_KEY, accountId);
+                        const recoveredLibrary = readLibraryData(recovered.value);
+                        if (accountId === accountIdRef.current) {
+                            cacheGifVaultFolders(recoveredLibrary.folders);
+                            setLibrary(recoveredLibrary);
+                        }
+                        showToast({
+                            text: "Discord could not save the favorite removal. The GIF may return after reconnecting; GIF Vault recovered the removed item's metadata.",
+                            variant: "critical",
+                        });
+                    })().catch(recoveryError => {
+                        logger.error("Failed to recover GIF Vault metadata after favorite removal failure", recoveryError);
                     });
                 },
             );
@@ -520,14 +641,14 @@ function GifVaultModal({
         }
 
         try {
-            const accountId = accountIdRef.current;
             if (!accountId || !isGifVaultAccountCurrent(accountId))
                 throw new Error("The Discord account changed.");
             let nextLibrary: GifLibraryData | undefined;
             await updateAccountScopedData<GifLibraryData>(
                 DATA_KEY,
                 old => {
-                    nextLibrary = removeLibraryGifMetadata(readLibraryData(old), gif.key);
+                    const latest = readLibraryData(old);
+                    nextLibrary = removeLibraryGifMetadata(latest, gif.key);
                     return nextLibrary;
                 },
                 accountId,
@@ -572,7 +693,12 @@ function GifVaultModal({
 
     function createFolder() {
         const name = newFolder.trim();
-        if (!name) return;
+        if (
+            !name ||
+            name.length > 32 ||
+            name.toLocaleLowerCase() === UNFILED.toLocaleLowerCase() ||
+            name.toLocaleLowerCase() === ALL.toLocaleLowerCase()
+        ) return;
         void saveLibrary(latest => createLibraryFolder(latest, name)).then(saved => {
             if (saved) setNewFolder("");
         });
@@ -747,7 +873,9 @@ function GifVaultModal({
         const newName = folderNameDraft.trim();
         if (
             !newName ||
+            newName.length > 32 ||
             newName.toLocaleLowerCase() === UNFILED.toLocaleLowerCase() ||
+            newName.toLocaleLowerCase() === ALL.toLocaleLowerCase() ||
             library.folders.some(
                 folder =>
                     folder !== oldName &&
@@ -781,11 +909,15 @@ function GifVaultModal({
     const newFolderName = newFolder.trim().toLocaleLowerCase();
     const canCreateFolder =
         newFolderName &&
+        newFolder.trim().length <= 32 &&
         newFolderName !== UNFILED.toLocaleLowerCase() &&
+        newFolderName !== ALL.toLocaleLowerCase() &&
         !library.folders.some(folder => folder.toLocaleLowerCase() === newFolderName);
     const canRenameFolder =
         folderNameDraft.trim() &&
+        folderNameDraft.trim().length <= 32 &&
         folderNameDraft.trim().toLocaleLowerCase() !== UNFILED.toLocaleLowerCase() &&
+        folderNameDraft.trim().toLocaleLowerCase() !== ALL.toLocaleLowerCase() &&
         !library.folders.some(
             folder =>
                 folder !== editingFolder &&
@@ -830,6 +962,27 @@ function GifVaultModal({
                     <div className="vc-gif-vault-notice" role="alert">
                         Some GIF Vault data could not be loaded or saved. Check the Vencord console
                         for details.
+                        <Button
+                            variant="secondary"
+                            onClick={() => setLoadAttempt(value => value + 1)}
+                            disabled={claimingLegacyData}
+                        >
+                            Retry loading
+                        </Button>
+                    </div>
+                )}
+                {legacyMigrationLabels.length > 0 && (
+                    <div className="vc-gif-vault-notice" role="status">
+                        Legacy GIF Vault {legacyMigrationLabels.join(", ")} data is available, but
+                        its account ownership is ambiguous. Existing data is preserved. Confirm
+                        which account owns it before recovery.
+                        <Button
+                            variant="secondary"
+                            onClick={confirmClaimLegacyData}
+                            disabled={claimingLegacyData}
+                        >
+                            {claimingLegacyData ? "Recovering..." : "Recover for this account"}
+                        </Button>
                     </div>
                 )}
 
