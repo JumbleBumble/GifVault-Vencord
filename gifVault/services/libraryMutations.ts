@@ -8,15 +8,15 @@ import { normalizeGifFavoriteKey } from "../data/gifData";
 import { ALL, type GifLibraryData, type GifTileSize,UNFILED } from "../data/types";
 
 function copyAssignments(assignments: Record<string, string[]>) {
-    return Object.fromEntries(
+    return Object.assign(Object.create(null), Object.fromEntries(
         Object.entries(assignments).map(([key, folders]) => [key, [...folders]]),
-    );
+    )) as Record<string, string[]>;
 }
 
 function copyStableAssignments(assignments: Record<string, string[]>) {
-    return Object.fromEntries(
+    return Object.assign(Object.create(null), Object.fromEntries(
         Object.entries(assignments).map(([key, ids]) => [key, [...ids]]),
-    );
+    )) as Record<string, string[]>;
 }
 
 function ensureStableFolderData(library: GifLibraryData): {
@@ -111,7 +111,7 @@ export function normalizeImportedLibrary(
     for (const folder of folders)
         folderAliases.set(folder.toLocaleLowerCase(), folder);
 
-    const assignments: Record<string, string[]> = {};
+    const assignments: Record<string, string[]> = Object.create(null);
     for (const [gifKey, assignedFolders] of Object.entries(library.assignments)) {
         const normalizedAssignments = [...new Set(assignedFolders.flatMap(folder => {
             const canonical = folderAliases.get(folder.trim().toLocaleLowerCase());
@@ -121,14 +121,14 @@ export function normalizeImportedLibrary(
             assignments[gifKey] = normalizedAssignments;
     }
 
-    const titleOverrides: Record<string, string> = {};
+    const titleOverrides: Record<string, string> = Object.create(null);
     for (const [gifKey, title] of Object.entries(library.titleOverrides)) {
         const normalizedTitle = title.trim();
         if (normalizedTitle) titleOverrides[gifKey] = normalizedTitle;
     }
 
     const stable = ensureStableFolderData({ ...library, folders });
-    const folderAssignmentsById: Record<string, string[]> = {};
+    const folderAssignmentsById: Record<string, string[]> = Object.create(null);
     if (library.folderAssignmentsById) {
         for (const [gifKey, ids] of Object.entries(library.folderAssignmentsById)) {
             const remapped = ids.flatMap(id => {
@@ -283,7 +283,10 @@ export function setLibraryGifTitle(
     title: string,
     originalTitle: string,
 ): GifLibraryData {
-    const titleOverrides = { ...library.titleOverrides };
+    const titleOverrides: Record<string, string> = Object.assign(
+        Object.create(null),
+        library.titleOverrides,
+    );
     const normalizedTitle = title.trim();
     if (!normalizedTitle) return library;
     if (normalizedTitle.length > 100) return library;
@@ -297,7 +300,10 @@ export function removeLibraryGifMetadata(
     gifKey: string,
 ): GifLibraryData {
     const assignments = copyAssignments(library.assignments);
-    const titleOverrides = { ...library.titleOverrides };
+    const titleOverrides: Record<string, string> = Object.assign(
+        Object.create(null),
+        library.titleOverrides,
+    );
     const folderAssignmentsById = copyStableAssignments(library.folderAssignmentsById ?? {});
     delete assignments[gifKey];
     delete titleOverrides[gifKey];
@@ -347,8 +353,14 @@ export function recoverLibraryGifMetadata(
         for (const folder of removed.assignments[gifKey] ?? []) {
             if (!folders.includes(folder)) folders.push(folder);
         }
-    const folderIds = { ...stable.folderIds };
-    const folderNamesById = { ...stable.folderNamesById };
+    const folderIds: Record<string, string> = Object.assign(
+        Object.create(null),
+        stable.folderIds,
+    );
+    const folderNamesById: Record<string, string> = Object.assign(
+        Object.create(null),
+        stable.folderNamesById,
+    );
     for (const [folder, id] of Object.entries(removed.folderIds ?? {})) {
         if (!folderIds[folder] && !Object.values(folderIds).includes(id)) {
             folderIds[folder] = id;
@@ -366,7 +378,10 @@ export function recoverLibraryGifMetadata(
         delete assignments[gifKey];
     }
 
-    const titleOverrides = { ...stable.titleOverrides };
+    const titleOverrides: Record<string, string> = Object.assign(
+        Object.create(null),
+        stable.titleOverrides,
+    );
     if (!titleChanged && removed.titleOverrides[gifKey])
         titleOverrides[gifKey] = removed.titleOverrides[gifKey];
     if (titleChanged && latestTitle !== undefined)
@@ -419,7 +434,10 @@ export function reconcileLibraryFavoriteMetadata(
     if (!remap.size) return library;
 
     const assignments = copyAssignments(library.assignments);
-    const titleOverrides = { ...library.titleOverrides };
+    const titleOverrides: Record<string, string> = Object.assign(
+        Object.create(null),
+        library.titleOverrides,
+    );
     const folderAssignmentsById = copyStableAssignments(library.folderAssignmentsById ?? {});
     for (const [oldKey, newKey] of remap) {
         if (assignments[oldKey]?.length) {
@@ -455,6 +473,7 @@ export function mergeImportedLibrary(
     current: GifLibraryData,
     importedValue: GifLibraryData,
     keyRemap: Map<string, string>,
+    sourceKeyRemap: ReadonlyMap<string, string> = new Map(),
 ): GifLibraryData {
     const normalizedCurrent = normalizeImportedLibrary(current);
     const imported = normalizeImportedLibrary(importedValue);
@@ -474,7 +493,26 @@ export function mergeImportedLibrary(
     }
 
     const assignments = copyAssignments(normalizedCurrent.assignments);
-    const titleOverrides = { ...normalizedCurrent.titleOverrides };
+    const titleOverrides: Record<string, string> = Object.assign(
+        Object.create(null),
+        normalizedCurrent.titleOverrides,
+    );
+    for (const [sourceKey, destinationKey] of sourceKeyRemap) {
+        if (sourceKey === destinationKey) continue;
+        const sourceFolders = normalizedCurrent.assignments[sourceKey] ?? [];
+        if (sourceFolders.length)
+            assignments[destinationKey] = [
+                ...new Set([...(assignments[destinationKey] ?? []), ...sourceFolders]),
+            ];
+        delete assignments[sourceKey];
+
+        const sourceTitle = normalizedCurrent.titleOverrides[sourceKey];
+        if (
+            sourceTitle &&
+            !Object.hasOwn(titleOverrides, destinationKey)
+        ) titleOverrides[destinationKey] = sourceTitle;
+        delete titleOverrides[sourceKey];
+    }
     const { folderIds, folderNamesById } = ensureStableFolderData({
         ...normalizedCurrent,
         folders,
@@ -492,6 +530,15 @@ export function mergeImportedLibrary(
     const folderAssignmentsById = copyStableAssignments(
         normalizedCurrent.folderAssignmentsById ?? {},
     );
+    for (const [sourceKey, destinationKey] of sourceKeyRemap) {
+        if (sourceKey === destinationKey) continue;
+        const sourceIds = normalizedCurrent.folderAssignmentsById?.[sourceKey] ?? [];
+        if (sourceIds.length)
+            folderAssignmentsById[destinationKey] = [
+                ...new Set([...(folderAssignmentsById[destinationKey] ?? []), ...sourceIds]),
+            ];
+        delete folderAssignmentsById[sourceKey];
+    }
 
     const remapImportedKey = (key: string) => {
         const exactMatch = keyRemap.get(key);
@@ -525,11 +572,19 @@ export function mergeImportedLibrary(
             titleOverrides[actualKey] = title;
     }
 
+    const hasDestinationLibraryState =
+        normalizedCurrent.folders.length > 0 ||
+        Object.keys(normalizedCurrent.assignments).length > 0 ||
+        Object.keys(normalizedCurrent.titleOverrides).length > 0 ||
+        Object.keys(normalizedCurrent.folderAssignmentsById ?? {}).length > 0;
+
     return {
         folders,
         assignments,
         titleOverrides,
-        layoutSize: normalizedCurrent.layoutSize,
+        layoutSize: hasDestinationLibraryState
+            ? normalizedCurrent.layoutSize
+            : imported.layoutSize,
         folderIds,
         folderNamesById,
         folderAssignmentsById,

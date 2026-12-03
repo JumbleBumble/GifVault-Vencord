@@ -5,7 +5,10 @@
  */
 
 import { getFavoriteIdentityUrl, isRecord } from "../data/gifData";
-import { isGifFolderManifest } from "../data/types";
+import { isGifFolderManifest, normalizeGifVaultFilename } from "../data/types";
+
+const MAX_EXPORT_MANIFEST_BYTES = 5 * 1024 * 1024;
+export const MAX_LEGACY_EXPORT_REUSE_BYTES = 128 * 1024 * 1024;
 
 export interface ExistingGifExportEntry {
         filename: string;
@@ -18,7 +21,7 @@ export interface GifExportFileReadAdapter {
         readTextFile(filename: string): Promise<string | undefined>;
         fileSize(filename: string): Promise<number>;
         sha256(filename: string): Promise<string>;
-        readBytes(filename: string): Promise<Uint8Array>;
+        readBytes(filename: string, maxBytes?: number): Promise<Uint8Array>;
 }
 
 export interface ExistingGifExportIndex {
@@ -83,14 +86,20 @@ export function createBrowserExportFileReadAdapter(
             async listFiles() {
                 const names: string[] = [];
                 for await (const entry of (directory as any).values()) {
-                    if (entry.kind === "file") names.push(entry.name);
+                    names.push(entry.name);
                 }
                 return names;
             },
             async readTextFile(filename) {
                 try {
                     const handle = await directory.getFileHandle(filename);
-                    return await (await handle.getFile()).text();
+                    const file = await handle.getFile();
+                    if (file.size > MAX_EXPORT_MANIFEST_BYTES)
+                        throw new Error("The GIF Vault export manifest exceeds the 5 MB read limit.");
+                    const content = await file.text();
+                    if (new TextEncoder().encode(content).length > MAX_EXPORT_MANIFEST_BYTES)
+                        throw new Error("The GIF Vault export manifest exceeds the 5 MB read limit.");
+                    return content;
                 } catch (error) {
                     if (error instanceof DOMException && error.name === "NotFoundError")
                         return undefined;
@@ -108,15 +117,25 @@ export function createBrowserExportFileReadAdapter(
             },
             async sha256(filename) {
                 const file = await (await directory.getFileHandle(filename)).getFile();
+                if (file.size > MAX_LEGACY_EXPORT_REUSE_BYTES)
+                    throw new Error("The export file exceeds the bounded reuse read limit.");
                 const bytes = new Uint8Array(await file.arrayBuffer());
+                if (bytes.byteLength !== file.size)
+                    throw new Error("The export file changed while it was being read.");
                 const digest = await crypto.subtle.digest("SHA-256", bytes);
                 return [...new Uint8Array(digest)]
                     .map(byte => byte.toString(16).padStart(2, "0"))
                     .join("");
             },
-            async readBytes(filename) {
+            async readBytes(filename, maxBytes) {
                 const file = await (await directory.getFileHandle(filename)).getFile();
-                return new Uint8Array(await file.arrayBuffer());
+                if (maxBytes !== undefined &&
+                    (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || file.size > maxBytes))
+                    throw new Error("The export file exceeds the read limit.");
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                if (bytes.byteLength !== file.size)
+                    throw new Error("The export file changed while it was being read.");
+                return bytes;
             },
         };
 }
@@ -133,10 +152,12 @@ export function createNativeExportFileReadAdapter(
     ): GifExportFileReadAdapter {
         return {
             listFiles: () => native.listFiles(folderToken),
-            readTextFile: filename => native.readTextFile(folderToken, filename),
+            readTextFile: filename =>
+                native.readTextFile(folderToken, filename, MAX_EXPORT_MANIFEST_BYTES),
             fileSize: filename => native.fileSize(folderToken, filename),
             sha256: filename => native.sha256File(folderToken, filename),
-            readBytes: filename => native.readFileBytes(folderToken, filename),
+            readBytes: (filename, maxBytes) =>
+                native.readFileBytes(folderToken, filename, maxBytes),
         };
 }
 
@@ -167,10 +188,22 @@ export async function commitBrowserStagedExport(
     const published = new Set<string>();
     let manifestAttempted = false;
     try {
+        const normalizedFilenames = new Set<string>();
         for (const filename of filenames) {
+            const normalized = normalizeGifVaultFilename(filename);
+            if (normalizedFilenames.has(normalized))
+                throw new Error(`The browser export contains duplicate filename aliases: ${filename}`);
+            normalizedFilenames.add(normalized);
             try {
                 await directory.getFileHandle(filename);
                 throw new Error(`The export target already exists: ${filename}`);
+            } catch (error) {
+                if (!(error instanceof DOMException && error.name === "NotFoundError"))
+                    throw error;
+            }
+            try {
+                await directory.getDirectoryHandle(filename);
+                throw new Error(`The export target is a directory: ${filename}`);
             } catch (error) {
                 if (!(error instanceof DOMException && error.name === "NotFoundError"))
                     throw error;

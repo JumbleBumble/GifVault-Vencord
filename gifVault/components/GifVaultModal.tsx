@@ -64,7 +64,6 @@ import {
     createLibraryFolder,
     deleteLibraryFolder,
     reconcileLibraryFavoriteMetadata,
-    recoverLibraryGifMetadata,
     removeLibraryGifMetadata,
     renameLibraryFolder,
     reorderLibraryFolder,
@@ -142,6 +141,10 @@ function GifVaultModal({
     const folderDragCleanupRef = useRef<(() => void) | null>(null);
     const accountIdRef = useRef(getCurrentGifVaultAccountId());
     const libraryRevisionRef = useRef(0);
+    const intentionalGifAssignmentChangesRef = useRef(new Set<string>());
+    const intentionalGifTitleChangesRef = useRef(new Set<string>());
+    const deletedFolderNamesRef = useRef(new Set<string>());
+    const renamedFolderNamesRef = useRef(new Map<string, string>());
     const currentAccountId = useStateFromStores([UserStore], () =>
         UserStore.getCurrentUser()?.id,
     );
@@ -253,22 +256,27 @@ function GifVaultModal({
         let cancelled = false;
         const accountId = accountIdRef.current;
         if (!accountId || !isGifVaultAccountCurrent(accountId)) return;
+        if (legacyMigrationLabels.length) return;
         const revision = libraryRevisionRef.current;
 
         let reconciledLibrary: GifLibraryData | undefined;
         void (async () => {
             try {
-                await updateAccountScopedData<GifLibraryData>(
-                    DATA_KEY,
-                    oldValue => {
-                        reconciledLibrary = reconcileLibraryFavoriteMetadata(
-                            readLibraryData(oldValue),
-                            favoriteGifs.map(gif => gif.key),
-                        );
-                        return reconciledLibrary;
-                    },
-                    accountId,
-                );
+                const existing = await getAccountScopedData<unknown>(DATA_KEY, DATA_KEY, accountId);
+                if (existing.value !== undefined) {
+                    await updateAccountScopedData<GifLibraryData>(
+                        DATA_KEY,
+                        oldValue => {
+                            if (oldValue === undefined) return EMPTY_LIBRARY;
+                            reconciledLibrary = reconcileLibraryFavoriteMetadata(
+                                readLibraryData(oldValue),
+                                favoriteGifs.map(gif => gif.key),
+                            );
+                            return reconciledLibrary;
+                        },
+                        accountId,
+                    );
+                }
                 if (
                     cancelled ||
                     libraryRevisionRef.current !== revision ||
@@ -276,7 +284,7 @@ function GifVaultModal({
                     !isGifVaultAccountCurrent(accountId)
                 )
                     return;
-                cacheGifVaultFolders(reconciledLibrary.folders);
+                cacheGifVaultFolders(reconciledLibrary.folders, accountId);
                 setLibrary(reconciledLibrary);
             } catch (error) {
                 if (cancelled) return;
@@ -287,7 +295,7 @@ function GifVaultModal({
         return () => {
             cancelled = true;
         };
-    }, [favoriteGifs, loaded]);
+    }, [favoriteGifs, loaded, legacyMigrationLabels]);
 
     useEffect(() => {
         if (favoriteGifs.length === 0) {
@@ -406,21 +414,56 @@ function GifVaultModal({
         setSaving(true);
         try {
             let committed: GifLibraryData | undefined;
+            let before: GifLibraryData | undefined;
             await updateAccountScopedData<GifLibraryData>(
                 DATA_KEY,
                 old => {
-                    committed = mutate(readLibraryData(old));
+                    const previous = readLibraryData(old);
+                    before = previous;
+                    const next = mutate(previous);
+                    committed = next;
+                    if (next) {
+                        for (const key of new Set([
+                            ...Object.keys(previous.assignments),
+                            ...Object.keys(next.assignments),
+                            ...Object.keys(previous.titleOverrides),
+                            ...Object.keys(next.titleOverrides),
+                        ])) {
+                            const beforeFolders = previous.assignments[key] ?? [];
+                            const afterFolders = next.assignments[key] ?? [];
+                            if (
+                                beforeFolders.length !== afterFolders.length ||
+                                beforeFolders.some((folder, index) => folder !== afterFolders[index])
+                            )
+                                intentionalGifAssignmentChangesRef.current.add(key);
+                            if (previous.titleOverrides[key] !== next.titleOverrides[key])
+                                intentionalGifTitleChangesRef.current.add(key);
+                        }
+                        for (const name of previous.folders) {
+                            if (!next.folders.includes(name))
+                                deletedFolderNamesRef.current.add(name);
+                            const renamed = next.folders.find(folder =>
+                                folder !== name &&
+                                next.folderIds?.[folder] &&
+                                next.folderIds[folder] === previous.folderIds?.[name]
+                            );
+                            if (renamed)
+                                renamedFolderNamesRef.current.set(name, renamed);
+                        }
+                    }
                     return committed;
                 },
                 accountId,
             );
             if (!committed) throw new Error("GIF Vault library mutation did not commit.");
+            if (committed === before)
+                return false;
             if (
                 libraryRevisionRef.current !== revision ||
                 !isGifVaultAccountCurrent(accountId)
             )
                 return false;
-            cacheGifVaultFolders(committed.folders);
+            cacheGifVaultFolders(committed.folders, accountId);
             setLibrary(committed);
             return true;
         } catch (error) {
@@ -551,10 +594,16 @@ function GifVaultModal({
         }
     }
 
-    function assignFolders(gifKey: string, folders: string[]) {
-        void saveLibrary(latest =>
-            setLibraryGifFolders(latest, gifKey, folders)
-        );
+    function assignFolders(gifKey: string, folder?: string) {
+        void saveLibrary(latest => {
+            const assigned = latest.assignments[gifKey] ?? [];
+            const folders = !folder
+                ? []
+                : assigned.includes(folder)
+                    ? assigned.filter(name => name !== folder)
+                    : [...assigned, folder];
+            return setLibraryGifFolders(latest, gifKey, folders);
+        });
     }
 
     async function saveGifTitle(gifKey: string) {
@@ -607,18 +656,55 @@ function GifVaultModal({
                     void (async () => {
                         await updateAccountScopedData(
                             DATA_KEY,
-                            old => recoverLibraryGifMetadata(
-                                readLibraryData(old),
-                                gif.key,
-                                removeLibraryGifMetadata(removedLibrary, gif.key),
-                                removedLibrary,
-                            ),
+                            old => {
+                                const latest = readLibraryData(old);
+                                const assignments = Object.assign(Object.create(null), latest.assignments);
+                                const titleOverrides = Object.assign(Object.create(null), latest.titleOverrides);
+                                const folderAssignmentsById = Object.assign(
+                                    Object.create(null),
+                                    latest.folderAssignmentsById,
+                                );
+                                if (!intentionalGifAssignmentChangesRef.current.has(gif.key)) {
+                                    const latestAssignment = latest.assignments[gif.key];
+                                    if (!latestAssignment?.length) {
+                                        const recoveredFolders = (removedLibrary.assignments[gif.key] ?? [])
+                                            .map(folder => renamedFolderNamesRef.current.get(folder) ?? folder)
+                                            .filter(folder =>
+                                                !deletedFolderNamesRef.current.has(folder) &&
+                                                latest.folders.includes(folder),
+                                            );
+                                        if (recoveredFolders.length) {
+                                            assignments[gif.key] = [...new Set(recoveredFolders)];
+                                            const stable = latest.folderIds ?? {};
+                                            const recoveredIds = recoveredFolders
+                                                .map(folder => stable[folder])
+                                                .filter((id): id is string => !!id);
+                                            if (recoveredIds.length)
+                                                folderAssignmentsById[gif.key] = [...new Set(recoveredIds)];
+                                        }
+                                    }
+                                } else if (!latest.assignments[gif.key]?.length) {
+                                    delete assignments[gif.key];
+                                    delete folderAssignmentsById[gif.key];
+                                }
+                                const recoveredTitle = removedLibrary.titleOverrides[gif.key];
+                                if (!intentionalGifTitleChangesRef.current.has(gif.key) &&
+                                    !Object.hasOwn(latest.titleOverrides, gif.key) &&
+                                    recoveredTitle)
+                                    titleOverrides[gif.key] = recoveredTitle;
+                                return {
+                                    ...latest,
+                                    assignments,
+                                    titleOverrides,
+                                    folderAssignmentsById,
+                                };
+                            },
                             accountId,
                         );
                         const recovered = await getAccountScopedData<GifLibraryData>(DATA_KEY, DATA_KEY, accountId);
                         const recoveredLibrary = readLibraryData(recovered.value);
                         if (accountId === accountIdRef.current) {
-                            cacheGifVaultFolders(recoveredLibrary.folders);
+                            cacheGifVaultFolders(recoveredLibrary.folders, accountId);
                             setLibrary(recoveredLibrary);
                         }
                         showToast({
@@ -654,7 +740,7 @@ function GifVaultModal({
                 accountId,
             );
             if (!nextLibrary) throw new Error("GIF Vault metadata mutation did not commit.");
-            cacheGifVaultFolders(nextLibrary.folders);
+            cacheGifVaultFolders(nextLibrary.folders, accountId);
             setLibrary(nextLibrary);
             showToast({ text: "GIF removed from favorites.", variant: "success" });
         } catch (error) {
@@ -1359,17 +1445,9 @@ function GifVaultModal({
                                                 titleDraft={gifTitleDraft}
                                                 onPreview={() => setRandomGif(gif)}
                                                 onToggleFolder={folder => {
-                                                    const assigned =
-                                                        library.assignments[gif.key] ?? [];
                                                     assignFolders(
                                                         gif.key,
-                                                        folder === ""
-                                                            ? []
-                                                            : assigned.includes(folder)
-                                                              ? assigned.filter(
-                                                                    name => name !== folder,
-                                                                )
-                                                              : [...assigned, folder],
+                                                        folder === "" ? undefined : folder,
                                                     );
                                                 }}
                                                 onTitleDraftChange={setGifTitleDraft}

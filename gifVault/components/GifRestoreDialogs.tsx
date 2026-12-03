@@ -24,8 +24,9 @@ function registerGifVaultDialog(key: string, accountId?: string) {
     ownedGifVaultDialogs.set(key, { key, accountId });
 }
 
-export function closeGifVaultRestoreDialogs() {
+export function closeGifVaultRestoreDialogs(accountId?: string) {
     for (const [key, owned] of ownedGifVaultDialogs) {
+        if (accountId && owned.accountId !== accountId) continue;
         closeModal(owned.key);
         ownedGifVaultDialogs.delete(key);
     }

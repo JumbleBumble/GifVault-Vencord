@@ -25,6 +25,7 @@ import {
     type FavoriteGif,
     type GifFolderExportProgress,
     type GifLibraryData,
+    normalizeGifVaultFilename,
     parseGifJsonBackup,
     serializeGifV2Backup,
     serializeGifV2FolderManifest,
@@ -43,6 +44,7 @@ import {
     createNativeExportFileReadAdapter,
     type ExistingGifExportEntry,
     type GifExportFileReadAdapter,
+    MAX_LEGACY_EXPORT_REUSE_BYTES,
     readExistingGifExportIndex,
 } from "./folderFiles";
 import { mergeImportedLibrary } from "./libraryMutations";
@@ -90,7 +92,7 @@ function getSafeFilenamePart(value: string) {
     return safe || "gif";
 }
 
-function getGifExportName(
+export function getGifExportName(
     gif: FavoriteGif,
     library: GifLibraryData,
     nativeFavoriteMap: Record<string, unknown>,
@@ -105,7 +107,7 @@ function getGifExportName(
         if (title) return title;
     }
 
-    return library.assignments[gif.key]?.join("_") || "unfiled";
+    return gif.title?.trim() || "GIF";
 }
 
 function getGifExtension(contentType: string, url: string, format: number, detectedExtension?: string) {
@@ -139,7 +141,7 @@ function getStableExportIdentity(gif: FavoriteGif) {
     return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-function allocateExportFilename(
+export function allocateExportFilename(
     gif: FavoriteGif,
     title: string,
     extension: string,
@@ -149,8 +151,7 @@ function allocateExportFilename(
     let filename = `${stem}.${extension}`;
     let suffix = 2;
     while ([...reservedNames].some(reserved =>
-        reserved.normalize("NFKC").toLocaleLowerCase() ===
-        filename.normalize("NFKC").toLocaleLowerCase()
+        normalizeGifVaultFilename(reserved) === normalizeGifVaultFilename(filename)
     )) {
         filename = `${stem}_${suffix}.${extension}`;
         suffix++;
@@ -193,7 +194,7 @@ async function validateReusableExportEntry(
     } else {
         let bytes: Uint8Array;
         try {
-            bytes = await adapter.readBytes(entry.filename);
+            bytes = await adapter.readBytes(entry.filename, MAX_LEGACY_EXPORT_REUSE_BYTES);
             validateGifBytes(bytes);
             const actualHash = await adapter.sha256(entry.filename);
             return { size, sha256: actualHash };
@@ -203,7 +204,7 @@ async function validateReusableExportEntry(
     }
 }
 
-async function processGifExportItem(
+export async function processGifExportItem(
     gif: FavoriteGif,
     index: number,
     title: string,
@@ -211,24 +212,30 @@ async function processGifExportItem(
     existingIndex: Awaited<ReturnType<typeof readExistingGifExportIndex>>,
     adapter: GifExportFileReadAdapter,
     reservedNames: Set<string>,
+    claimedFilenames: Map<string, string>,
     signal: AbortSignal,
     stageMedia: (filename: string, bytes: Uint8Array, blob: Blob) => Promise<void>,
 ) {
     const existingEntry = findExistingExportEntry(gif, existingIndex);
     if (existingEntry) {
-        const reusable = await validateReusableExportEntry(gif, existingEntry, adapter);
-        if (reusable) {
-            return {
-                file: {
-                    index: index + 1,
-                    filename: existingEntry.filename,
-                    key: gif.key,
-                    title,
-                    folders: library.assignments[gif.key] ?? [],
-                    size: reusable.size,
-                    sha256: reusable.sha256,
-                },
-            };
+        const existingKey = normalizeGifVaultFilename(existingEntry.filename);
+        const claimedBy = claimedFilenames.get(existingKey);
+        if (!claimedBy || claimedBy === gif.key) {
+            const reusable = await validateReusableExportEntry(gif, existingEntry, adapter);
+            if (reusable) {
+                claimedFilenames.set(existingKey, gif.key);
+                return {
+                    file: {
+                        index: index + 1,
+                        filename: existingEntry.filename,
+                        key: gif.key,
+                        title,
+                        folders: library.assignments[gif.key] ?? [],
+                        size: reusable.size,
+                        sha256: reusable.sha256,
+                    },
+                };
+            }
         }
     }
 
@@ -369,6 +376,7 @@ export async function exportFavoriteGifsToNativeFolder(
     const fileAdapter = createNativeExportFileReadAdapter(Native, folderPath);
     const reservedNames = new Set(await fileAdapter.listFiles());
     const existingIndex = await readExistingGifExportIndex(fileAdapter);
+    const claimedFilenames = new Map<string, string>();
 
     const files: Array<{
         index: number;
@@ -399,6 +407,7 @@ export async function exportFavoriteGifsToNativeFolder(
                 existingIndex,
                 fileAdapter,
                 reservedNames,
+                claimedFilenames,
                 signal,
                 async (filename, bytes) => {
                     await Native!.stageBytes(folderPath, stagingId!, filename, bytes);
@@ -483,6 +492,7 @@ export async function exportFavoriteGifsToFolder(
     const fileAdapter = createBrowserExportFileReadAdapter(directory);
     const reservedNames = new Set(await fileAdapter.listFiles());
     const existingIndex = await readExistingGifExportIndex(fileAdapter);
+    const claimedFilenames = new Map<string, string>();
 
     const files: Array<{
         index: number;
@@ -514,6 +524,7 @@ export async function exportFavoriteGifsToFolder(
                 existingIndex,
                 fileAdapter,
                 reservedNames,
+                claimedFilenames,
                 signal,
                 async (filename, _bytes, blob) => {
                     await writeDirectoryFile(stagingDirectory, filename, blob);
@@ -587,20 +598,37 @@ export async function importGifVaultBackupData(
     const library = readLibraryData(parsedBackup.library);
     const importedFavorites = readBackupFavorites(parsedBackup.favoriteGifs);
     const normalizedVerifiedReplacementMap = verifiedReplacementMap
-        ? new Map(
-            [...verifiedReplacementMap].map(([url, replacement]) => [
-                normalizeGifFavoriteKey(url) ?? url,
-                {
-                    nativeKey: replacement.nativeKey,
-                    sourceIdentity:
-                        normalizeGifFavoriteKey(replacement.sourceIdentity) ??
-                        replacement.sourceIdentity,
-                },
-            ]),
-        )
+        ? new Map<string, VerifiedGifFavoriteReplacement>()
         : undefined;
+    const ambiguousVerifiedReplacementKeys = new Set<string>();
+    if (verifiedReplacementMap && normalizedVerifiedReplacementMap) {
+        for (const [url, replacement] of verifiedReplacementMap) {
+            const normalizedUrl = normalizeGifFavoriteKey(url) ?? url;
+            const normalized = {
+                nativeKey: replacement.nativeKey,
+                sourceIdentity:
+                    normalizeGifFavoriteKey(replacement.sourceIdentity) ??
+                    replacement.sourceIdentity,
+            };
+            const prior = normalizedVerifiedReplacementMap.get(normalizedUrl);
+            if (
+                prior &&
+                (
+                    prior.nativeKey !== normalized.nativeKey ||
+                    prior.sourceIdentity !== normalized.sourceIdentity
+                )
+            ) {
+                normalizedVerifiedReplacementMap.delete(normalizedUrl);
+                ambiguousVerifiedReplacementKeys.add(normalizedUrl);
+                continue;
+            }
+            if (ambiguousVerifiedReplacementKeys.has(normalizedUrl)) continue;
+            normalizedVerifiedReplacementMap.set(normalizedUrl, normalized);
+        }
+    }
     let importCounts = { added: 0, existing: 0, merged: 0 };
     let importedKeyRemap = new Map<string, string>();
+    let importedSourceKeyRemap = new Map<string, string>();
     let importedKeyOutcomes = new Map<string, "added" | "existing" | "repaired">();
     if (Object.keys(importedFavorites).length) {
         if (!isGifVaultAccountCurrent(accountId))
@@ -614,7 +642,9 @@ export async function importGifVaultBackupData(
                     throw new DOMException("The GIF Vault import was cancelled.", "AbortError");
                 if (!isRecord(current))
                     throw new Error("Discord's favorite GIF settings are unavailable.");
-                const gifs = isRecord(current.gifs) ? current.gifs : {};
+                const gifs: Record<string, unknown> = isRecord(current.gifs)
+                    ? Object.assign(Object.create(null), current.gifs)
+                    : Object.create(null);
                 current.gifs = gifs;
                 let added = 0;
                 let existingCount = 0;
@@ -624,6 +654,7 @@ export async function importGifVaultBackupData(
                     string,
                     "added" | "existing" | "repaired"
                 >();
+                const nextImportedSourceKeyRemap = new Map<string, string>();
 
                 const existingUrls = new Set<string>();
                 const existingUrlKeys = new Map<string, string>();
@@ -694,58 +725,95 @@ export async function importGifVaultBackupData(
                                 const src = httpUrl(favorite.src) ?? url;
                                 existing.url = url;
                                 existing.src = src;
+                                existing.downloadUrl = src;
                             }
                             if (
                                 typeof favorite.format === "number" &&
-                                existing.format !== favorite.format
+                                existing.format === undefined
                             ) {
                                 existing.format = favorite.format;
                             }
                             if (
                                 typeof favorite.width === "number" &&
-                                existing.width !== favorite.width
+                                existing.width === undefined
                             ) {
                                 existing.width = favorite.width;
                             }
                             if (
                                 typeof favorite.height === "number" &&
-                                existing.height !== favorite.height
+                                existing.height === undefined
                             ) {
                                 existing.height = favorite.height;
                             }
-                            const sourceKeys = Object.keys(gifs).filter(nativeKey =>
-                                nativeKey !== actualKey &&
-                                isRecord(gifs[nativeKey]) &&
-                                (normalizeGifFavoriteKey(nativeKey) ?? nativeKey) ===
-                                    verifiedReplacement.sourceIdentity,
-                            );
+                            const sourceKeys = Object.keys(gifs).filter(nativeKey => {
+                                if (!isRecord(gifs[nativeKey])) return false;
+                                const nativeFavorite = gifs[nativeKey];
+                                if (
+                                    (normalizeGifFavoriteKey(nativeKey) ?? nativeKey) ===
+                                    verifiedReplacement.sourceIdentity
+                                ) return true;
+                                return [nativeFavorite.url, nativeFavorite.src, nativeFavorite.downloadUrl]
+                                    .some(source => normalizeGifFavoriteKey(source) ===
+                                        verifiedReplacement.sourceIdentity);
+                            });
                             if (sourceKeys.length === 1) {
                                 const [sourceKey] = sourceKeys;
                                 const sourceFavorite = gifs[sourceKey];
                                 const sourceUrl = isRecord(sourceFavorite)
                                     ? getFavoriteIdentityUrl(sourceKey, sourceFavorite)
                                     : undefined;
-                                delete gifs[sourceKey];
-                                if (sourceUrl && existingUrlKeys.get(sourceUrl) === sourceKey) {
-                                    const nextExistingKey = Object.entries(gifs).find(
-                                        ([nativeKey, value]) =>
-                                            isRecord(value) &&
-                                            getFavoriteIdentityUrl(nativeKey, value) === sourceUrl,
-                                    )?.[0];
-                                    if (nextExistingKey) {
-                                        existingUrlKeys.set(sourceUrl, nextExistingKey);
-                                    } else {
-                                        existingUrlKeys.delete(sourceUrl);
-                                        existingUrls.delete(sourceUrl);
+                                if (sourceKey === actualKey) {
+                                    const replacementKey = httpUrl(key) ?? url;
+                                    if (replacementKey && replacementKey !== sourceKey) {
+                                        if (Object.hasOwn(gifs, replacementKey)) {
+                                            nextImportedKeyOutcomes.set(key, "existing");
+                                            existingCount++;
+                                            nextImportedKeyRemap.set(key, actualKey);
+                                            continue;
+                                        }
+                                        delete gifs[sourceKey];
+                                        gifs[replacementKey] = existing;
+                                        nextImportedSourceKeyRemap.set(sourceKey, replacementKey);
+                                        if (sourceUrl) {
+                                            existingUrlKeys.delete(sourceUrl);
+                                            existingUrls.delete(sourceUrl);
+                                        }
+                                        existingUrlKeys.set(url ?? replacementKey, replacementKey);
+                                        existingUrls.add(url ?? replacementKey);
+                                        nextImportedKeyRemap.set(key, replacementKey);
+                                        nextImportedKeyOutcomes.set(key, "repaired");
+                                        merged++;
+                                        continue;
                                     }
                                 }
-                                nextImportedKeyOutcomes.set(key, "repaired");
-                                merged++;
+                                if (sourceKey !== actualKey) {
+                                    delete gifs[sourceKey];
+                                    nextImportedSourceKeyRemap.set(sourceKey, actualKey);
+                                    if (sourceUrl && existingUrlKeys.get(sourceUrl) === sourceKey) {
+                                        const nextExistingKey = Object.entries(gifs).find(
+                                            ([nativeKey, value]) =>
+                                                isRecord(value) &&
+                                                getFavoriteIdentityUrl(nativeKey, value) === sourceUrl,
+                                        )?.[0];
+                                        if (nextExistingKey) {
+                                            existingUrlKeys.set(sourceUrl, nextExistingKey);
+                                        } else {
+                                            existingUrlKeys.delete(sourceUrl);
+                                            existingUrls.delete(sourceUrl);
+                                        }
+                                    }
+                                    nextImportedKeyOutcomes.set(key, "repaired");
+                                    merged++;
+                                } else {
+                                    nextImportedKeyOutcomes.set(key, "existing");
+                                    existingCount++;
+                                }
                             } else {
                                 nextImportedKeyOutcomes.set(key, "existing");
                                 existingCount++;
                             }
-                            nextImportedKeyRemap.set(key, actualKey);
+                            if (!nextImportedKeyRemap.has(key))
+                                nextImportedKeyRemap.set(key, actualKey);
                             continue;
                         }
                     }
@@ -774,6 +842,7 @@ export async function importGifVaultBackupData(
                 importCounts = { added, existing: existingCount, merged };
                 importedKeyRemap = nextImportedKeyRemap;
                 importedKeyOutcomes = nextImportedKeyOutcomes;
+                importedSourceKeyRemap = nextImportedSourceKeyRemap;
             },
             0,
             (error: unknown) => {
@@ -793,13 +862,18 @@ export async function importGifVaultBackupData(
         DATA_KEY,
         old => {
             const latest = readLibraryData(old);
-            mergedLibrary = mergeImportedLibrary(latest, library, importedKeyRemap);
+            mergedLibrary = mergeImportedLibrary(
+                latest,
+                library,
+                importedKeyRemap,
+                importedSourceKeyRemap,
+            );
             return mergedLibrary;
         },
         accountId,
     );
     if (!mergedLibrary) throw new Error("GIF Vault import metadata did not commit.");
-    cacheGifVaultFolders(mergedLibrary.folders);
+    cacheGifVaultFolders(mergedLibrary.folders, accountId);
     return {
         ...importCounts,
         keyRemap: importedKeyRemap,

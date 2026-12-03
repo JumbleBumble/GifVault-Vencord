@@ -161,12 +161,17 @@ export type GifFolderDirectory =
 const MAX_BACKUP_ENTRIES = 50_000;
 export const MAX_V2_EXPORT_BYTES = 5 * 1024 * 1024;
 
+export function normalizeGifVaultFilename(filename: string) {
+    return filename.normalize("NFKC").toLocaleLowerCase();
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isSafeManifestFilename(value: unknown): value is string {
     if (typeof value !== "string") return false;
+    const normalized = normalizeGifVaultFilename(value);
     if (
         !value ||
         value === "." ||
@@ -177,6 +182,11 @@ function isSafeManifestFilename(value: unknown): value is string {
         value.includes("\\") ||
         /[<>:"|?*\u0000-\u001f]/.test(value) ||
         /[. ]$/.test(value)
+    ) return false;
+    if (
+        normalized === "gif-vault-export.json" ||
+        normalized.startsWith(".gif-vault-staging-") ||
+        normalized.startsWith(".gif-vault-")
     ) return false;
     return !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(value);
 }
@@ -193,7 +203,13 @@ function isHttpUrl(value: unknown) {
 
 function validOptionalNumber(value: unknown) {
     return value === undefined ||
-        (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 0xffffffff);
+        (
+            typeof value === "number" &&
+            Number.isFinite(value) &&
+            Number.isInteger(value) &&
+            value >= 0 &&
+            value <= 0xffffffff
+        );
 }
 
 function isValidLibrary(value: unknown) {
@@ -206,9 +222,13 @@ function isValidLibrary(value: unknown) {
         return false;
     if (Object.entries(value.assignments).some(([key, folders]) =>
         key.length > 8192 ||
-        !Array.isArray(folders) ||
-        folders.length > 1000 ||
-        folders.some(folder => typeof folder !== "string" || folder.length > 100)
+        (
+            typeof folders === "string"
+                ? folders.length > 100
+                : !Array.isArray(folders) ||
+                    folders.length > 1000 ||
+                    folders.some(folder => typeof folder !== "string" || folder.length > 100)
+        )
     )) return false;
     if (!isPlainRecord(value.titleOverrides))
         return false;
@@ -343,14 +363,19 @@ function decodeHybridLibrary(value: unknown): GifLibraryData | undefined {
     if (!isValidLibrary(value)) return;
     const legacy = value as GifLibraryData;
     if (!legacy.folders || legacy.folders.length === 0) {
+        const titleOverrides: Record<string, string> = Object.create(null);
+        for (const [key, title] of Object.entries(legacy.titleOverrides ?? {})) {
+            if (typeof title === "string" && title.trim() && utf8Length(title) <= 500)
+                titleOverrides[key] = title;
+        }
         return {
             folders: [],
             assignments: {},
-            titleOverrides: {},
+            titleOverrides,
             layoutSize: legacy.layoutSize ?? "small",
-            folderIds: {},
-            folderNamesById: {},
-            folderAssignmentsById: {},
+            folderIds: Object.create(null),
+            folderNamesById: Object.create(null),
+            folderAssignmentsById: Object.create(null),
         };
     }
     const folderAliases = new Map<string, string>();
@@ -592,6 +617,16 @@ export function isGifFolderManifest(value: unknown): value is GifFolderManifest 
     return parseGifFolderManifest(value) !== undefined;
 }
 
+export function decodeGifFolderManifestLibrary(
+    value: unknown,
+    version: number,
+): GifLibraryData | undefined {
+    if (version === BACKUP_VERSION)
+        return normalizeV2Library(value);
+    if (version === LEGACY_BACKUP_VERSION)
+        return decodeHybridLibrary(value);
+}
+
 export function parseGifJsonBackup(value: unknown): GifJsonBackup | undefined {
     if (!isPlainRecord(value) || !validFavoriteMap(value.favoriteGifs)) return;
     if (value.version === BACKUP_VERSION) {
@@ -651,8 +686,9 @@ export function parseGifFolderManifest(value: unknown): GifFolderManifest | unde
                 (file.sha256 !== undefined &&
                     (typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(file.sha256)))
             ) return;
-            if (filenames.has(file.filename) || keys.has(file.key)) return;
-            filenames.add(file.filename);
+            const normalizedFilename = normalizeGifVaultFilename(file.filename);
+            if (filenames.has(normalizedFilename) || keys.has(file.key)) return;
+            filenames.add(normalizedFilename);
             keys.add(file.key);
             if (value.version === BACKUP_VERSION) {
                 if (file.folders !== undefined || file.folderIds === undefined) return;
@@ -687,7 +723,7 @@ export function parseGifFolderManifest(value: unknown): GifFolderManifest | unde
         format: "gif-vault-folder-export",
         version: value.version,
         favoriteGifs: value.favoriteGifs as Record<string, Record<string, unknown>> | undefined,
-        library: library ? encodeGifV2Library(library) : undefined,
+        library: value.library,
         files: value.files as GifFolderManifestFile[] | undefined,
     };
 }

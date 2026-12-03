@@ -25,6 +25,7 @@ import { GifVaultBackupSettings } from "./components/GifVaultBackupSettings";
 import { SafeGifVaultModal } from "./components/GifVaultModal";
 import {
     cacheGifVaultFolders,
+    clearGifVaultFolderCache,
     getCachedGifVaultFolders,
     getFavoriteIdentityUrl,
     getNativeFavoriteMap,
@@ -182,12 +183,14 @@ function getNextFavoriteOrder(favorites: Record<string, unknown>) {
 async function addGifToFolder({
     gifUrl,
     folder,
+    expectedAccountId,
     contentType,
     width,
     height,
 }: {
     gifUrl: string;
     folder: string;
+    expectedAccountId: string;
     contentType?: string;
     width?: number;
     height?: number;
@@ -195,6 +198,8 @@ async function addGifToFolder({
     const accountId = getCurrentGifVaultAccountId();
     if (!accountId)
         throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
+    if (accountId !== expectedAccountId)
+        throw new Error("The Discord account changed. Try again.");
     let favoritedForThisAction = false;
     try {
         const favoriteUrl = normalizeGifFavoriteKey(gifUrl);
@@ -260,7 +265,10 @@ async function addGifToFolder({
         if (!library.folders.includes(folder))
             throw new Error("The selected GIF Vault folder no longer exists.");
 
-        const assignments = { ...library.assignments };
+        const assignments: Record<string, string[]> = Object.assign(
+            Object.create(null),
+            library.assignments,
+        );
         assignments[resolvedGifKey] = [...new Set([...(assignments[resolvedGifKey] ?? []), folder])];
         await updateAccountScopedData(
             DATA_KEY,
@@ -335,7 +343,9 @@ const patchGifContextMenu: NavContextMenuPatchCallback = (
         isGifLikeUrl(gifUrl);
     if (!gifUrl || !isGifLike) return;
 
-    const folders = getCachedGifVaultFolders();
+    const accountId = getCurrentGifVaultAccountId();
+    if (!accountId || !isGifVaultAccountCurrent(accountId)) return;
+    const folders = getCachedGifVaultFolders(accountId);
     if (!folders.length) return;
 
     children.push(
@@ -353,6 +363,7 @@ const patchGifContextMenu: NavContextMenuPatchCallback = (
                         void addGifToFolder({
                             gifUrl,
                             folder,
+                            expectedAccountId: accountId,
                             contentType: mediaItem?.contentType,
                             width: mediaItem?.width,
                             height: mediaItem?.height,
@@ -409,8 +420,16 @@ export default definePlugin({
 
     start() {
         document.addEventListener("keydown", onKeydown);
-        getAccountScopedData<unknown>(DATA_KEY, DATA_KEY)
-            .then(({ value }) => cacheGifVaultFolders(readLibraryData(value).folders))
+        const accountId = getCurrentGifVaultAccountId();
+        if (!accountId) {
+            clearGifVaultFolderCache();
+            return;
+        }
+        getAccountScopedData<unknown>(DATA_KEY, DATA_KEY, accountId)
+            .then(({ value }) => {
+                if (!isGifVaultAccountCurrent(accountId)) return;
+                cacheGifVaultFolders(readLibraryData(value).folders, accountId);
+            })
             .catch(error => logger.error("Failed to load GIF Vault folders", error));
     },
 
@@ -418,6 +437,7 @@ export default definePlugin({
         document.removeEventListener("keydown", onKeydown);
         const operation = getGifVaultOperation();
         if (operation) cancelGifVaultOperation(operation.id);
+        clearGifVaultFolderCache();
         closeGifVaultRestoreDialogs();
     },
 

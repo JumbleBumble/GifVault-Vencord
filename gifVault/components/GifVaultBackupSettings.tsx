@@ -33,8 +33,10 @@ import {
 import {
     cancelGifVaultOperation,
     finishGifVaultOperation,
+    getGifVaultOperation,
     type GifVaultOperationState,
     isGifVaultOperationCancelRequested,
+    isGifVaultOperationCurrent,
     markGifVaultOperationFinalizing,
     reconcileGifVaultOperationAccount,
     startGifVaultOperation,
@@ -68,8 +70,13 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
         );
 
         useEffect(() => {
-            if (!reconcileGifVaultOperationAccount())
-                closeGifVaultRestoreDialogs();
+            if (!reconcileGifVaultOperationAccount()) {
+                const pending = restoreInputOperationRef.current;
+                const operation = getGifVaultOperation();
+                restoreInputOperationRef.current = undefined;
+                if (pending) finishGifVaultOperation(pending.id);
+                closeGifVaultRestoreDialogs(operation?.accountId ?? pending?.accountId);
+            }
         }, [accountId]);
 
         useEffect(
@@ -77,6 +84,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 const unsubscribe = subscribeGifVaultOperation(operation => {
                     if (!operation) {
                         setBusy(false);
+                        restoreInputOperationRef.current = undefined;
                         return;
                     }
                     setBusy(true);
@@ -89,6 +97,15 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             },
             [],
         );
+
+        useEffect(() => () => {
+            const pending = restoreInputOperationRef.current;
+            restoreInputOperationRef.current = undefined;
+            if (pending) {
+                cancelGifVaultOperation(pending.id);
+                finishGifVaultOperation(pending.id);
+            }
+        }, []);
 
         async function exportBackup() {
             setExportProgress(undefined);
@@ -116,6 +133,9 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             directory: GifFolderDirectory,
             operation: GifVaultOperationState,
         ) {
+            if (!isGifVaultOperationCurrent(operation.id)) {
+                throw new DOMException("The Discord account or operation changed.", "AbortError");
+            }
             const initialProgress: GifFolderRestoreProgress = {
                 completed: 0,
                 total: 0,
@@ -127,11 +147,15 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
 
             try {
                 const manifest = await readGifFolderManifest(directory);
+                if (!isGifVaultOperationCurrent(operation.id))
+                    throw new DOMException("The Discord account or operation changed.", "AbortError");
                 let uploadExpired = false;
                 let channelId: string | undefined;
 
                 if (isGifFolderManifest(manifest?.manifest)) {
                     uploadExpired = await askAboutExpiredGifUploads(operation.accountId);
+                    if (!isGifVaultOperationCurrent(operation.id))
+                        throw new DOMException("The Discord account or operation changed.", "AbortError");
                     if (uploadExpired) {
                         const savedChannelId =
                             (await getAccountScopedData<string>(
@@ -140,6 +164,8 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                                 operation.accountId,
                             )).value ?? "";
                         channelId = await askForGifRestoreChannel(savedChannelId, operation.accountId);
+                        if (!isGifVaultOperationCurrent(operation.id))
+                            throw new DOMException("The Discord account or operation changed.", "AbortError");
                         if (!channelId) {
                             showToast({
                                 text: "A Discord upload channel is required. Use /uploadgifshere in a channel or enter a valid channel ID.",
@@ -159,6 +185,8 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                             operation.accountId,
                         )).value ?? "";
                     channelId = await askForGifRestoreChannel(savedChannelId, operation.accountId);
+                    if (!isGifVaultOperationCurrent(operation.id))
+                        throw new DOMException("The Discord account or operation changed.", "AbortError");
                     if (!channelId) {
                         showToast({
                             text: "A Discord upload channel is required. Use /uploadgifshere in a channel or enter a valid channel ID.",
@@ -186,6 +214,7 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     manifest,
                     filename => askAboutIndeterminateGifUpload(filename, operation.accountId),
                     filename => askAboutUnresolvedGifUpload(filename, operation.accountId),
+                    operation.accountId,
                 );
                 let channelPreferenceSaveFailed = false;
                 if (!result.interrupted && channelId && result.uploaded > 0) {
@@ -283,7 +312,8 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     });
                 }
             } finally {
-                finishGifVaultOperation(operation.id);
+                if (restoreInputOperationRef.current?.id !== operation.id)
+                    finishGifVaultOperation(operation.id);
             }
         }
 
@@ -298,12 +328,15 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 return;
             }
             const operation =
-                restoreInputOperationRef.current ??
-                startGifVaultOperation("restore");
+                restoreInputOperationRef.current;
             restoreInputOperationRef.current = undefined;
             if (!operation) {
                 setRestoreProgress(undefined);
-                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                return;
+            }
+            if (!isGifVaultOperationCurrent(operation.id)) {
+                finishGifVaultOperation(operation.id);
+                showToast({ text: "The Discord account or operation changed. Try again.", variant: "critical" });
                 return;
             }
             try {
@@ -549,8 +582,8 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                                     ? "Finalizing export; cancellation is no longer guaranteed."
                                   : exportProgress.phase === "complete"
                                     ? exportProgress.failed
-                                        ? `Downloaded ${Math.max(0, exportProgress.completed - exportProgress.failed)} GIF${Math.max(0, exportProgress.completed - exportProgress.failed) === 1 ? "" : "s"}; ${exportProgress.failed} unavailable.`
-                                        : `Downloaded ${exportProgress.total} GIF${exportProgress.total === 1 ? "" : "s"}.`
+                                        ? `Processed ${exportProgress.completed} of ${exportProgress.total} GIFs; ${exportProgress.failed} unavailable.`
+                                        : `Processed ${exportProgress.total} GIF${exportProgress.total === 1 ? "" : "s"} for export.`
                                     : exportProgress.phase === "cancelled"
                                       ? `Cancelled after ${exportProgress.completed} of ${exportProgress.total} GIFs.`
                                       : exportProgress.phase === "error"

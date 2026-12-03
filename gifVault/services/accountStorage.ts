@@ -96,12 +96,13 @@ export async function claimLegacyGifVaultData(
         throw new Error("The Discord account changed before legacy GIF Vault data could be claimed.");
 
     return withMigrationLock(async () => {
+        if (!isGifVaultAccountCurrent(accountId))
+            throw new Error("The Discord account changed before legacy GIF Vault data could be claimed.");
         const keys = LEGACY_SCOPED_KEYS.flatMap(({ baseKey, legacyKey }) => [
             getGifVaultAccountDataKey(baseKey, accountId),
             legacyKey,
         ]);
         const values = await DataStore.getMany<unknown>(keys);
-        const entries: [IDBValidKey, unknown][] = [];
         const migrated: string[] = [];
         const unchanged: string[] = [];
 
@@ -111,15 +112,16 @@ export async function claimLegacyGifVaultData(
             if (target !== undefined) {
                 unchanged.push(key.label);
             } else if (legacy !== undefined) {
-                entries.push([getGifVaultAccountDataKey(key.baseKey, accountId), legacy]);
                 migrated.push(key.label);
             }
         }
 
-        if (entries.length) {
+        if (migrated.length) {
             const state = await DataStore.get<Record<string, Record<string, boolean>>>(
                 LEGACY_MIGRATION_STATE_KEY,
             );
+            if (!isGifVaultAccountCurrent(accountId))
+                throw new DOMException("The Discord account changed.", "AbortError");
             const marker = await DataStore.get<Record<string, boolean>>(LEGACY_MIGRATION_KEY);
             const nextState =
                 state && typeof state === "object" && !Array.isArray(state)
@@ -130,23 +132,44 @@ export async function claimLegacyGifVaultData(
                         ]),
                     )
                     : {};
+            const actuallyMigrated: string[] = [];
             for (const label of migrated) {
                 const key = LEGACY_SCOPED_KEYS.find(candidate => candidate.label === label);
                 if (!key) continue;
+                const targetKey = getGifVaultAccountDataKey(key.baseKey, accountId);
+                const legacyIndex = LEGACY_SCOPED_KEYS.findIndex(candidate => candidate.label === label);
+                const legacyValue = values[legacyIndex * 2 + 1];
+                let changed = false;
+                await DataStore.update<unknown>(
+                    targetKey,
+                    oldValue => {
+                        if (!isGifVaultAccountCurrent(accountId))
+                            throw new DOMException("The Discord account changed.", "AbortError");
+                        if (oldValue !== undefined)
+                            return oldValue;
+                        changed = true;
+                        return legacyValue;
+                    },
+                );
+                if (!changed) continue;
+                actuallyMigrated.push(key.label);
                 nextState[key.baseKey] = {
                     ...(nextState[key.baseKey] ?? {}),
                     [accountId]: true,
                 };
             }
-            entries.push([LEGACY_MIGRATION_STATE_KEY, nextState]);
-            entries.push([
-                LEGACY_MIGRATION_KEY,
-                {
-                    ...(marker && typeof marker === "object" && !Array.isArray(marker) ? marker : {}),
-                    [accountId]: true,
-                },
-            ]);
-            await DataStore.setMany(entries);
+            if (actuallyMigrated.length)
+                await DataStore.setMany([
+                    [LEGACY_MIGRATION_STATE_KEY, nextState],
+                    [
+                        LEGACY_MIGRATION_KEY,
+                        {
+                            ...(marker && typeof marker === "object" && !Array.isArray(marker) ? marker : {}),
+                            [accountId]: true,
+                        },
+                    ],
+                ]);
+            migrated.splice(0, migrated.length, ...actuallyMigrated);
         }
 
         return { migrated, unchanged };
@@ -160,7 +183,13 @@ export function setAccountScopedData<T>(
 ) {
     if (!accountId)
         throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
-    return DataStore.set(getGifVaultAccountDataKey(baseKey, accountId), value);
+    if (!isGifVaultAccountCurrent(accountId))
+        return Promise.reject(new DOMException("The Discord account changed.", "AbortError"));
+    return withMigrationLock(() =>
+        isGifVaultAccountCurrent(accountId)
+            ? DataStore.set(getGifVaultAccountDataKey(baseKey, accountId), value)
+            : Promise.reject(new DOMException("The Discord account changed.", "AbortError")),
+    );
 }
 
 export function updateAccountScopedData<T>(
@@ -172,12 +201,14 @@ export function updateAccountScopedData<T>(
         throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
     if (!isGifVaultAccountCurrent(accountId))
         throw new Error("The Discord account changed before GIF Vault metadata could be updated.");
-    return DataStore.update<T>(
-        getGifVaultAccountDataKey(baseKey, accountId),
-        oldValue => {
-            if (!isGifVaultAccountCurrent(accountId))
-                throw new DOMException("The Discord account changed.", "AbortError");
-            return updater(oldValue);
-        },
+    return withMigrationLock(() =>
+        DataStore.update<T>(
+            getGifVaultAccountDataKey(baseKey, accountId),
+            oldValue => {
+                if (!isGifVaultAccountCurrent(accountId))
+                    throw new DOMException("The Discord account changed.", "AbortError");
+                return updater(oldValue);
+            },
+        ),
     );
 }

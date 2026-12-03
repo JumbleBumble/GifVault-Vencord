@@ -5,10 +5,12 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 
 import { dialog, IpcMainInvokeEvent } from "electron";
+
+import { normalizeGifVaultFilename } from "./data/types";
 
 interface AuthorizedFolder {
     rootPath: string;
@@ -184,8 +186,14 @@ export async function fileSize(event: IpcMainInvokeEvent, folderToken: string, f
 }
 
 export async function sha256File(event: IpcMainInvokeEvent, folderToken: string, filename: string) {
-    const buffer = await fs.readFile(await resolveSafeFile(event, folderToken, filename));
-    return createHash("sha256").update(buffer).digest("hex");
+    const filePath = await resolveSafeFile(event, folderToken, filename);
+    return await new Promise<string>((resolve, reject) => {
+        const hash = createHash("sha256");
+        const stream = createReadStream(filePath);
+        stream.on("data", chunk => hash.update(chunk));
+        stream.on("end", () => resolve(hash.digest("hex")));
+        stream.on("error", reject);
+    });
 }
 
 export async function writeTextFile(event: IpcMainInvokeEvent, folderToken: string, filename: string, content: string) {
@@ -284,8 +292,9 @@ export async function stageBytes(
 ) {
     if (!isSafeBasename(filename))
         throw new Error("GIF Vault filename is invalid or unsafe.");
-    if (filename === "gif-vault-export.json" ||
-        filename.toLocaleLowerCase().startsWith(".gif-vault-"))
+    const normalizedFilename = normalizeGifVaultFilename(filename);
+    if (normalizedFilename === "gif-vault-export.json" ||
+        normalizedFilename.startsWith(".gif-vault-"))
         throw new Error("GIF Vault filename is reserved.");
 
     const stagingDirectory = await getStagingDirectory(event, folderToken, stagingId);
@@ -311,11 +320,12 @@ export async function commitStagedExport(
         throw new Error("GIF Vault staging identifier is invalid.");
     if (filenames.some(filename =>
         !isSafeBasename(filename) ||
-        filename === "gif-vault-export.json" ||
-        filename.toLocaleLowerCase().startsWith(".gif-vault-")
+        normalizeGifVaultFilename(filename) === "gif-vault-export.json" ||
+        normalizeGifVaultFilename(filename).startsWith(".gif-vault-")
     ))
         throw new Error("GIF Vault filename is invalid or unsafe.");
-    if (new Set(filenames).size !== filenames.length)
+    const normalizedFilenames = filenames.map(normalizeGifVaultFilename);
+    if (new Set(normalizedFilenames).size !== filenames.length)
         throw new Error("GIF Vault staged filenames contain duplicates.");
 
     const rootPath = await getAuthorizedRoot(event, folderToken, "export");
@@ -345,8 +355,8 @@ export async function commitStagedExport(
             throw new Error("GIF Vault export manifest contains an invalid file entry.");
         const { filename } = file;
         if (!isSafeBasename(filename) ||
-            filename === "gif-vault-export.json" ||
-            filename.toLocaleLowerCase().startsWith(".gif-vault-") ||
+            normalizeGifVaultFilename(filename) === "gif-vault-export.json" ||
+            normalizeGifVaultFilename(filename).startsWith(".gif-vault-") ||
             typeof file.key !== "string" ||
             !file.key ||
             file.key.length > 8192 ||
@@ -356,12 +366,12 @@ export async function commitStagedExport(
             !Array.isArray(file.folderIds) ||
             file.folderIds.length > 100 ||
             file.folderIds.some((id: unknown) => typeof id !== "string" || !id || id.length > 100) ||
-            manifestFilenames.has(filename.normalize("NFKC").toLocaleLowerCase()))
+            manifestFilenames.has(normalizeGifVaultFilename(filename)))
             throw new Error("GIF Vault export manifest contains a reserved or duplicate filename.");
-        manifestFilenames.add(filename.normalize("NFKC").toLocaleLowerCase());
+        manifestFilenames.add(normalizeGifVaultFilename(filename));
     }
     for (const filename of filenames) {
-        if (!manifestFilenames.has(filename.normalize("NFKC").toLocaleLowerCase()))
+        if (!manifestFilenames.has(normalizeGifVaultFilename(filename)))
             throw new Error("GIF Vault staged media is missing from the export manifest.");
     }
 
@@ -523,7 +533,5 @@ export async function readFileBytes(
 
 export async function listFiles(event: IpcMainInvokeEvent, folderToken: string) {
     const rootPath = await getAuthorizedRoot(event, folderToken);
-    return (await fs.readdir(rootPath, { withFileTypes: true }))
-        .filter(entry => entry.isFile())
-        .map(entry => entry.name);
+    return (await fs.readdir(rootPath, { withFileTypes: true })).map(entry => entry.name);
 }

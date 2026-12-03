@@ -8,14 +8,21 @@ import { UserSettingsProtoStore } from "@webpack/common";
 
 import { ALL, EMPTY_LIBRARY, type FavoriteGif, type GifLibraryData, type GifSortOrder, UNFILED } from "./types";
 
-let gifVaultFolderCache: string[] = [];
+let gifVaultFolderCache: { accountId: string; folders: string[] } | undefined;
 
-export function cacheGifVaultFolders(folders: string[]) {
-    gifVaultFolderCache = [...folders];
+export function cacheGifVaultFolders(folders: string[], accountId: string) {
+    gifVaultFolderCache = { accountId, folders: [...folders] };
 }
 
-export function getCachedGifVaultFolders() {
-    return gifVaultFolderCache;
+export function getCachedGifVaultFolders(accountId: string) {
+    return gifVaultFolderCache?.accountId === accountId
+        ? [...gifVaultFolderCache.folders]
+        : [];
+}
+
+export function clearGifVaultFolderCache(accountId?: string) {
+    if (!accountId || gifVaultFolderCache?.accountId === accountId)
+        gifVaultFolderCache = undefined;
 }
 
 export function isGifSortOrder(value: string): value is GifSortOrder {
@@ -298,8 +305,8 @@ export function readLibraryData(value: unknown): GifLibraryData {
     }
 
     const usedIds = new Set<string>();
-    const folderIds: Record<string, string> = {};
-    const folderNamesById: Record<string, string> = {};
+    const folderIds: Record<string, string> = Object.create(null);
+    const folderNamesById: Record<string, string> = Object.create(null);
     for (const [index, folder] of folders.entries()) {
         const aliases = rawFolders.filter(raw =>
             raw.trim().toLocaleLowerCase() === folder.toLocaleLowerCase()
@@ -307,7 +314,9 @@ export function readLibraryData(value: unknown): GifLibraryData {
         let suppliedId: string | undefined;
         if (isRecord(value.folderIds)) {
             for (const alias of aliases) {
-                const candidate = value.folderIds[alias];
+                const candidate = Object.hasOwn(value.folderIds, alias)
+                    ? value.folderIds[alias]
+                    : undefined;
                 if (
                     typeof candidate === "string" &&
                     candidate.length > 0 &&

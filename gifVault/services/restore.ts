@@ -24,6 +24,8 @@ import {
 import { computeGifSha256, validateRestoreMediaBytes } from "../data/media";
 import {
     BACKUP_VERSION,
+    decodeGifFolderManifestLibrary,
+    encodeGifV2Library,
     type GifFolderDirectory,
     type GifFolderManifestFile,
     type GifFolderRestoreCheckpoint,
@@ -94,19 +96,39 @@ function assertGifRestoreDestination(channelId: string) {
     if (error) throw new Error(error);
 }
 
-async function readGifFolderFileBytes(directory: GifFolderDirectory, filename: string) {
+async function readGifFolderFileBytes(
+    directory: GifFolderDirectory,
+    filename: string,
+    expectedSize?: number,
+    maxBytes = MAX_RESTORE_FILE_BYTES,
+) {
     if (typeof directory === "object" && "kind" in directory && directory.kind === "files") {
         const file = directory.files[filename];
         if (!file) throw new Error(`The GIF backup file "${filename}" could not be found.`);
-        return new Uint8Array(await file.arrayBuffer());
+        if (file.size > maxBytes)
+            throw new Error(`"${filename}" exceeds the restore file read limit.`);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (bytes.byteLength !== file.size)
+            throw new Error(`"${filename}" changed size while restore was in progress.`);
+        if (expectedSize !== undefined && bytes.byteLength !== expectedSize)
+            throw new Error(`"${filename}" has a size that does not match its manifest.`);
+        return bytes;
     }
     if (typeof directory !== "string") {
         const handle = await directory.getFileHandle(filename);
-        return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+        const file = await handle.getFile();
+        if (file.size > maxBytes)
+            throw new Error(`"${filename}" exceeds the restore file read limit.`);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (bytes.byteLength !== file.size)
+            throw new Error(`"${filename}" changed size while restore was in progress.`);
+        if (expectedSize !== undefined && bytes.byteLength !== expectedSize)
+            throw new Error(`"${filename}" has a size that does not match its manifest.`);
+        return bytes;
     }
 
     if (!Native) throw new Error("Native GIF folder access is unavailable.");
-    const bytes = await Native.readFileBytes(directory, filename, MAX_RESTORE_FILE_BYTES);
+    const bytes = await Native.readFileBytes(directory, filename, maxBytes);
     if (!(bytes instanceof Uint8Array))
         throw new Error("The native GIF backup returned invalid file bytes.");
     return bytes;
@@ -240,7 +262,7 @@ async function createRestoreUploadDescriptor(
         size,
         getSha256: async () => {
             if (descriptor.sha256) return descriptor.sha256;
-            const bytes = await readGifFolderFileBytes(directory, filename);
+            const bytes = await readGifFolderFileBytes(directory, filename, size);
             try {
                 if (bytes.byteLength !== size)
                     throw new Error(`"${filename}" changed size while restore was in progress.`);
@@ -252,7 +274,7 @@ async function createRestoreUploadDescriptor(
             }
         },
         readFile: async () => {
-            const bytes = await readGifFolderFileBytes(directory, filename);
+            const bytes = await readGifFolderFileBytes(directory, filename, size);
             try {
                 if (bytes.byteLength !== size)
                     throw new Error(`"${filename}" changed size while restore was in progress.`);
@@ -306,16 +328,16 @@ async function checkGifUrlReachability(
         if (!response.ok) {
             if (typeof cancelGifResponseBody === "function")
                 await cancelGifResponseBody(response);
-            return "expired";
+            return "indeterminate";
         }
         const contentType = response.headers.get("content-type")?.toLocaleLowerCase() ?? "";
         const result = contentType
             ? contentType.startsWith("image/") || contentType.startsWith("video/")
                 ? "reachable"
-                : "expired"
+                : "indeterminate"
             : /\.(gif|avif|webp|jpe?g|png|mp4|webm)(?:$|[?#])/i.test(url)
                 ? "reachable"
-                : "expired";
+                : "indeterminate";
         if (typeof cancelGifResponseBody === "function")
             await cancelGifResponseBody(response);
         return result;
@@ -448,6 +470,90 @@ interface RestorePublicationCallbacks {
     uncertain: (nonce: string, messageId?: string) => Promise<void>;
     rejected: (nonce: string) => Promise<void>;
     confirmed: (uploads: UploadedGifFile[]) => Promise<void>;
+}
+
+export function preserveUnresolvedRestoreCheckpoint(
+    existing: GifFolderRestoreUploadCheckpoint | undefined,
+    pending: GifFolderRestoreUploadCheckpoint,
+): GifFolderRestoreUploadCheckpoint {
+    if (
+        existing &&
+        (
+            existing.status === "uncertain" ||
+            existing.status === "pending" ||
+            existing.status === undefined
+        )
+    ) return { ...existing, sha256: pending.sha256, name: existing.name ?? pending.name };
+    return pending;
+}
+
+export function isRejectedRestoreCheckpoint(
+    upload: GifFolderRestoreUploadCheckpoint,
+    nonce: string,
+    channelId: string | undefined,
+): boolean {
+    return upload.publicationNonce === nonce &&
+        (upload.channelId ?? channelId) === channelId;
+}
+
+export function markUncertainRestoreCheckpoints(
+    uploads: GifFolderRestoreUploadCheckpoint[],
+    nonce: string,
+    messageId: string | undefined,
+    channelId: string | undefined,
+    pendingSourceIds: ReadonlySet<string>,
+): GifFolderRestoreUploadCheckpoint[] {
+    return uploads.map(upload =>
+        (
+            (
+                upload.publicationNonce === nonce ||
+                pendingSourceIds.has(upload.sourceIdentity ?? "")
+            ) &&
+            (upload.channelId ?? channelId) === channelId
+        )
+            ? { ...upload, status: "uncertain", messageId }
+            : upload,
+    );
+}
+
+export function rejectRestoreCheckpoints(
+    uploads: GifFolderRestoreUploadCheckpoint[],
+    nonce: string,
+    channelId: string | undefined,
+): GifFolderRestoreUploadCheckpoint[] {
+    return uploads.filter(upload => !isRejectedRestoreCheckpoint(upload, nonce, channelId));
+}
+
+export function confirmRestoreCheckpoints(
+    uploads: GifFolderRestoreUploadCheckpoint[],
+    oldChannelId: string | undefined,
+    channelId: string,
+    batch: UploadedGifFile[],
+): GifFolderRestoreUploadCheckpoint[] {
+    const records = new Map(
+        uploads.map(upload => [
+            `${upload.channelId ?? oldChannelId ?? ""}\u0000${upload.sourceIdentity ?? ""}`,
+            upload,
+        ]),
+    );
+    for (const upload of batch) {
+        if (!upload.sourceIdentity || !upload.sha256) continue;
+        records.set(`${channelId}\u0000${upload.sourceIdentity}`, {
+            sourceIdentity: upload.sourceIdentity,
+            channelId,
+            url: upload.url,
+            proxyUrl: upload.proxyUrl,
+            name: upload.name,
+            width: upload.width,
+            height: upload.height,
+            messageId: upload.messageId,
+            attachmentId: upload.attachmentId,
+            allocatedAttachmentId: upload.attachmentId,
+            sha256: upload.sha256,
+            status: "confirmed",
+        });
+    }
+    return [...records.values()];
 }
 
 type DiscordAttachmentId = string | number;
@@ -960,9 +1066,9 @@ export async function restoreGifFolder(
     selectedManifest?: Awaited<ReturnType<typeof readGifFolderManifest>>,
     confirmIndeterminateUpload?: (filename: string) => Promise<boolean>,
     confirmUnresolvedUpload?: (filename: string) => Promise<boolean>,
+    accountId = getCurrentGifVaultAccountId(),
 ): Promise<GifFolderRestoreResult> {
     onProgress({ completed: 0, total: 0, phase: "preparing" });
-    const accountId = getCurrentGifVaultAccountId();
     if (!accountId)
         throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
     if (!isGifVaultAccountCurrent(accountId))
@@ -971,7 +1077,10 @@ export async function restoreGifFolder(
     const manifestValue = manifestResult?.manifest;
     const manifest = isGifFolderManifest(manifestValue) ? manifestValue : undefined;
     const manifestFavoriteMap = manifest?.favoriteGifs ?? {};
-    const manifestLibrary = readLibraryData(manifest?.library);
+    const manifestLibrary =
+        manifest
+            ? decodeGifFolderManifestLibrary(manifest.library, manifest.version) ?? readLibraryData(manifest.library)
+            : readLibraryData(undefined);
     const entries =
         manifest?.files?.filter(
             (file): file is GifFolderManifestFile =>
@@ -1015,7 +1124,7 @@ export async function restoreGifFolder(
         };
     }
 
-    const restoredFavorites: Record<string, Record<string, unknown>> = {};
+    const restoredFavorites: Record<string, Record<string, unknown>> = Object.create(null);
     const expiredUploads: RestoreUploadDescriptor[] = [];
     const entryStates = new Map<string, GifFolderRestoreEntry>(
         [...originalKeys].map(sourceKey => [
@@ -1031,12 +1140,12 @@ export async function restoreGifFolder(
     >();
     const library: GifLibraryData = {
         folders: [...new Set(manifestLibrary.folders)],
-        assignments: {},
-        titleOverrides: {},
+        assignments: Object.create(null),
+        titleOverrides: Object.create(null),
         layoutSize: manifestLibrary.layoutSize,
-        folderIds: { ...manifestLibrary.folderIds },
-        folderNamesById: { ...manifestLibrary.folderNamesById },
-        folderAssignmentsById: {},
+        folderIds: Object.assign(Object.create(null), manifestLibrary.folderIds),
+        folderNamesById: Object.assign(Object.create(null), manifestLibrary.folderNamesById),
+        folderAssignmentsById: Object.create(null),
     };
     const countOutcomes = (outcome: GifFolderRestoreDisposition) =>
         [...entryStates.values()].filter(entry => entry.outcome === outcome).length;
@@ -1330,13 +1439,14 @@ export async function restoreGifFolder(
         let reachable = checkpointUrl
             ? await checkGifUrlReachability(checkpointUrl, signal) === "reachable"
             : false;
+        let refreshedUrl: string | undefined;
 
         if (
             !reachable &&
             checkpointUpload.messageId &&
             (checkpointUpload.attachmentId || checkpointUpload.allocatedAttachmentId)
         ) {
-            const refreshedUrl = await findCheckpointAttachmentUrl(
+            refreshedUrl = await findCheckpointAttachmentUrl(
                 channelId,
                 checkpointUpload,
                 signal,
@@ -1357,6 +1467,7 @@ export async function restoreGifFolder(
                                     ? {
                                         ...upload,
                                         url: refreshedUrl,
+                                        proxyUrl: refreshedUrl,
                                         attachmentId:
                                             upload.attachmentId ?? upload.allocatedAttachmentId,
                                         status: "confirmed",
@@ -1388,7 +1499,8 @@ export async function restoreGifFolder(
             key: checkpointUrl,
             keyIsUrl: true,
             url: checkpointUrl,
-            src: httpUrl(checkpointUpload.proxyUrl) ?? checkpointUrl,
+            src: refreshedUrl ?? httpUrl(checkpointUpload.proxyUrl) ?? checkpointUrl,
+            downloadUrl: refreshedUrl ?? httpUrl(checkpointUpload.proxyUrl) ?? checkpointUrl,
             title,
             format: typeof currentFavorite.format === "number"
                 ? currentFavorite.format
@@ -1656,7 +1768,9 @@ export async function restoreGifFolder(
                 );
                 for (const item of batch) {
                     const source = expiredUploads.find(upload => upload.manifestKey === item.sourceIdentity);
-                    records.set(`${channelId}\u0000${item.sourceIdentity}`, {
+                    const recordKey = `${channelId}\u0000${item.sourceIdentity}`;
+                    const existing = records.get(recordKey);
+                    records.set(recordKey, preserveUnresolvedRestoreCheckpoint(existing, {
                         sourceIdentity: item.sourceIdentity,
                         channelId,
                         allocatedAttachmentId: item.allocatedAttachmentId,
@@ -1664,7 +1778,7 @@ export async function restoreGifFolder(
                         sha256: item.sha256,
                         name: source?.name,
                         status: "pending",
-                    });
+                    }));
                 }
                 return [...records.values()];
             });
@@ -1672,12 +1786,14 @@ export async function restoreGifFolder(
                 if (item.sourceIdentity) pendingUploads.add(item.sourceIdentity);
         },
         uncertain: async (nonce, messageId) => {
+            const identities = new Set(pendingUploads);
             await writeCheckpointUploads((uploads, old) =>
-                uploads.map(upload =>
-                    upload.publicationNonce === nonce &&
-                        (upload.channelId ?? old?.channelId) === channelId
-                        ? { ...upload, status: "uncertain", messageId }
-                        : upload,
+                markUncertainRestoreCheckpoints(
+                    uploads,
+                    nonce,
+                    messageId,
+                    channelId,
+                    identities,
                 ),
             );
             for (const identity of pendingUploads) uncertainUploads.add(identity);
@@ -1685,40 +1801,14 @@ export async function restoreGifFolder(
         },
         rejected: async nonce => {
             await writeCheckpointUploads((uploads, old) =>
-                uploads.filter(upload =>
-                    upload.publicationNonce !== nonce ||
-                    (upload.channelId ?? old?.channelId) !== channelId,
-                ),
+                rejectRestoreCheckpoints(uploads, nonce, channelId),
             );
             for (const identity of pendingUploads) rejectedUploads.add(identity);
             pendingUploads.clear();
         },
         confirmed: async batch => {
             await writeCheckpointUploads((oldUploads, old) => {
-                const records = new Map(
-                    oldUploads.map(upload => [
-                        `${upload.channelId ?? old?.channelId ?? ""}\u0000${upload.sourceIdentity ?? ""}`,
-                        upload,
-                    ]),
-                );
-                for (const upload of batch) {
-                    if (!upload.sourceIdentity || !upload.sha256) continue;
-                    records.set(`${channelId}\u0000${upload.sourceIdentity}`, {
-                        sourceIdentity: upload.sourceIdentity,
-                        channelId,
-                        url: upload.url,
-                        proxyUrl: upload.proxyUrl,
-                        name: upload.name,
-                        width: upload.width,
-                        height: upload.height,
-                        messageId: upload.messageId,
-                        attachmentId: upload.attachmentId,
-                        allocatedAttachmentId: upload.attachmentId,
-                        sha256: upload.sha256,
-                        status: "confirmed",
-                    });
-                }
-                return [...records.values()];
+                return confirmRestoreCheckpoints(oldUploads, old?.channelId, channelId!, batch);
             });
             for (const upload of batch) {
                 if (!upload.sourceIdentity) continue;
@@ -1828,6 +1918,7 @@ export async function restoreGifFolder(
         phase: "finalizing",
     });
     const verifiedReplacementMap = new Map<string, VerifiedGifFavoriteReplacement>();
+    const ambiguousReplacementUrls = new Set<string>();
     const nativeFavoriteMap = getNativeFavoriteMap();
     for (const [sourceIdentity, replacementUrl] of importKeyBySource) {
         const source = entryStates.get(sourceIdentity)?.source;
@@ -1844,14 +1935,37 @@ export async function restoreGifFolder(
                 return nativeIdentity ? [{ nativeKey, nativeIdentity }] : [];
             },
         );
+        const replacementMatches = replacementIdentity
+            ? nativeEntries.filter(entry => entry.nativeIdentity === replacementIdentity)
+            : [];
+        const sourceMatches = nativeEntries.filter(entry =>
+            entry.nativeIdentity === sourceIdentityNormalized
+        );
+        if (replacementMatches.length > 1 || sourceMatches.length > 1) continue;
+        if (ambiguousReplacementUrls.has(replacementUrl)) continue;
         const matchingNativeFavorite =
-            nativeEntries.find(entry => entry.nativeIdentity === replacementIdentity) ??
-            nativeEntries.find(entry => entry.nativeIdentity === sourceIdentityNormalized);
-        if (matchingNativeFavorite)
-            verifiedReplacementMap.set(replacementUrl, {
-                nativeKey: matchingNativeFavorite.nativeKey,
-                sourceIdentity: sourceIdentityNormalized,
-            });
+            replacementMatches.length === 1
+                ? replacementMatches[0]
+                : sourceMatches.length === 1
+                    ? sourceMatches[0]
+                    : undefined;
+        if (!matchingNativeFavorite) continue;
+        const prior = verifiedReplacementMap.get(replacementUrl);
+        if (
+            prior &&
+            (
+                prior.nativeKey !== matchingNativeFavorite.nativeKey ||
+                prior.sourceIdentity !== sourceIdentityNormalized
+            )
+        ) {
+            verifiedReplacementMap.delete(replacementUrl);
+            ambiguousReplacementUrls.add(replacementUrl);
+            continue;
+        }
+        verifiedReplacementMap.set(replacementUrl, {
+            nativeKey: matchingNativeFavorite.nativeKey,
+            sourceIdentity: sourceIdentityNormalized,
+        });
     }
     if (signal.aborted || !isGifVaultAccountCurrent(accountId)) {
         const cancelled = signal.aborted;
@@ -1871,7 +1985,7 @@ export async function restoreGifFolder(
         importResult = await importGifVaultBackupData({
             version: BACKUP_VERSION,
             favoriteGifs: restoredFavorites,
-            library,
+            library: encodeGifV2Library(library),
         }, accountId, signal, verifiedReplacementMap);
     } catch (error) {
         logger.error("GIF Vault local favorite import did not complete", error);
