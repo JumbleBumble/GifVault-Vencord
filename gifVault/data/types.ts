@@ -105,10 +105,17 @@ export interface GifFolderRestoreEntry {
     nativeKey?: string;
 }
 
+export interface GifFolderRestoreLimitFailureCounts {
+    localResourceLimit: number;
+    verifiedDiscordLimit: number;
+    serverFileSize: number;
+}
+
 export interface GifFolderRestoreResult {
     originalTotal: number;
     entries: GifFolderRestoreEntry[];
     sourceCounts: Record<GifFolderRestoreSource | "unclassified", number>;
+    limitFailureCounts: GifFolderRestoreLimitFailureCounts;
     existing: number;
     merged: number;
     uploaded: number;

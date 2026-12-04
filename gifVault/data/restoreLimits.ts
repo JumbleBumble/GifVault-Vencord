@@ -1,0 +1,14 @@
+/*
+ * Vencord, a Discord client mod
+ * Copyright (c) 2026 Jumble
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+export const MAX_RESTORE_BATCH_COUNT = 10;
+export const MAX_RESTORE_BATCH_MEMORY_BYTES = 128 * 1024 * 1024;
+export const MAX_RESTORE_LARGE_SINGLETON_MEMORY_BYTES = 512 * 1024 * 1024;
+export const RESTORE_MEMORY_ESTIMATE_MULTIPLIER = 5;
+export const MAX_RESTORE_FILE_BYTES = Math.floor(
+    MAX_RESTORE_LARGE_SINGLETON_MEMORY_BYTES / RESTORE_MEMORY_ESTIMATE_MULTIPLIER,
+);
+export const MAX_NATIVE_RESTORE_FILE_BYTES = MAX_RESTORE_FILE_BYTES;

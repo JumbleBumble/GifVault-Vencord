@@ -233,16 +233,30 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     `${result.sourceCounts.link} links, ${result.sourceCounts.checkpoint} checkpoints, ` +
                     `${result.sourceCounts.upload} local-file entries (${result.uploaded} uploads confirmed), ` +
                     `${result.sourceCounts.unclassified} unclassified`;
+                const limitFailureSummary = [
+                    result.limitFailureCounts.localResourceLimit > 0
+                        ? `${result.limitFailureCounts.localResourceLimit} rejected by GIF Vault's local resource limit`
+                        : undefined,
+                    result.limitFailureCounts.verifiedDiscordLimit > 0
+                        ? `${result.limitFailureCounts.verifiedDiscordLimit} rejected by Discord's verified upload limit`
+                        : undefined,
+                    result.limitFailureCounts.serverFileSize > 0
+                        ? `${result.limitFailureCounts.serverFileSize} rejected by Discord for file size`
+                        : undefined,
+                ].filter(Boolean).join("; ");
+                const limitFailureSuffix = limitFailureSummary
+                    ? ` Size-related failures: ${limitFailureSummary}.`
+                    : "";
                 showToast({
-                    text: result.cancelled
+                    text: `${result.cancelled
                         ? `Restore cancelled: ${result.uploaded} confirmed upload${result.uploaded === 1 ? "" : "s"} remain checkpointed; ${result.skipped} skipped, ${result.missingMedia} missing, ${result.errors} failed, ${result.unknown} unknown, ${result.unprocessed} unprocessed.`
                         : result.interrupted
                             ? `Restore stopped before the full import completed: ${result.uploaded} confirmed upload${result.uploaded === 1 ? "" : "s"} remain checkpointed; ${result.skipped} skipped, ${result.missingMedia} missing, ${result.errors} failed, ${result.unknown} unknown, ${result.unprocessed} unprocessed. No partial subset was imported automatically. Any favorite updates are optimistic; remote persistence is not confirmed.`
                             : result.checkpointCleanupFailed
-                                ? "Restore entries were imported, but the restore checkpoint could not be finalized; retries may reuse confirmed uploads."
+                            ? "Restore entries were imported, but the restore checkpoint could not be finalized; retries may reuse confirmed uploads."
                             : channelPreferenceSaveFailed
                                 ? "Restore completed, but GIF Vault could not save the selected upload channel."
-                                : `GIF Vault restore (${result.originalTotal} entries): ${dispositionSummary}. Sources: ${sourceSummary}.${result.added || result.merged ? " Discord favorite saves are optimistic; remote persistence is not confirmed." : ""}`,
+                                : `GIF Vault restore (${result.originalTotal} entries): ${dispositionSummary}. Sources: ${sourceSummary}.${result.added || result.merged ? " Discord favorite saves are optimistic; remote persistence is not confirmed." : ""}`}${limitFailureSuffix}`,
                     variant:
                         result.completedWithErrors ||
                         result.interrupted ||

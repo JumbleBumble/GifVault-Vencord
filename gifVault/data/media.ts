@@ -54,3 +54,19 @@ export async function validateRestoreMediaBytes(
     }
     return extension;
 }
+
+export async function validateAndHashRestoreMediaBytes(
+    bytes: Uint8Array,
+    expectedSize?: number,
+    expectedSha256?: string,
+) {
+    if (expectedSize !== undefined && bytes.byteLength !== expectedSize)
+        throw new Error("The restored media size does not match its manifest.");
+    const extension = validateGifBytes(bytes);
+    const sha256 = await computeGifSha256(bytes);
+    if (
+        expectedSha256 &&
+        sha256.toLocaleLowerCase() !== expectedSha256.toLocaleLowerCase()
+    ) throw new Error("The restored media failed its manifest SHA-256 integrity check.");
+    return { extension, sha256 };
+}

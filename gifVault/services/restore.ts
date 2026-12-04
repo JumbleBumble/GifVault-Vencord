@@ -21,7 +21,7 @@ import {
     positiveDimensionOr32,
     readLibraryData,
 } from "../data/gifData";
-import { computeGifSha256, validateRestoreMediaBytes } from "../data/media";
+import { validateAndHashRestoreMediaBytes } from "../data/media";
 import {
     BACKUP_VERSION,
     decodeGifFolderManifestLibrary,
@@ -63,9 +63,33 @@ import {
     processRestoreUploadBatches,
 } from "./restoreFiles";
 import { correlateRestoreImportResults } from "./restoreResultCorrelation";
+import {
+    getDiscordAttachmentLimitForChannel,
+    getGifRestoreUploadSizeError,
+    GifRestoreUploadFailure,
+    type GifRestoreUploadFailureReason,
+    type GifRestoreUploadLimitPolicy,
+    partitionGifRestoreUploadsByLimit,
+    resolveGifRestoreUploadLimit as resolveGifRestoreUploadLimitPolicy,
+} from "./restoreUploadLimit";
 
 const { uniqueId } = findByPropsLazy("uniqueId");
 const RESTORE_CHECKPOINT_KEY = "GifVault_restoreCheckpoint";
+
+interface AttributedRestoreUploadFailure {
+    sourceIdentity?: string;
+    failure: GifRestoreUploadFailure;
+}
+
+class RestoreUploadBatchFailure extends Error {
+    readonly failures: AttributedRestoreUploadFailure[];
+
+    constructor(message: string, failures: AttributedRestoreUploadFailure[]) {
+        super(message);
+        this.name = "RestoreUploadBatchFailure";
+        this.failures = failures;
+    }
+}
 
 function getScopedCheckpointUploads(checkpoint: GifFolderRestoreCheckpoint | undefined) {
     return (checkpoint?.uploads ?? []).map(upload =>
@@ -76,6 +100,7 @@ function getScopedCheckpointUploads(checkpoint: GifFolderRestoreCheckpoint | und
 }
 
 export { MAX_RESTORE_BATCH_MEMORY_BYTES, MAX_RESTORE_FILE_BYTES } from "./restoreFiles";
+export type { GifRestoreUploadLimitPolicy } from "./restoreUploadLimit";
 
 export function getGifRestoreDestinationError(channelId: string) {
     if (!/^\d{17,20}$/.test(channelId))
@@ -91,9 +116,107 @@ export function getGifRestoreDestinationError(channelId: string) {
     }
 }
 
+export function resolveGifRestoreUploadLimit(
+    channelId: string,
+    initiatingAccountId: string | undefined,
+): GifRestoreUploadLimitPolicy {
+    return resolveGifRestoreUploadLimitPolicy(
+        channelId,
+        initiatingAccountId,
+        {
+            getDestinationError: getGifRestoreDestinationError,
+            getInitiatingAccountId: getCurrentGifVaultAccountId,
+            getDiscordAttachmentLimit: getDiscordAttachmentLimitForChannel,
+        },
+    );
+}
+
 function assertGifRestoreDestination(channelId: string) {
     const error = getGifRestoreDestinationError(channelId);
     if (error) throw new Error(error);
+}
+
+function getRestoreUploadLimitFailures(
+    channelId: string,
+    accountId: string,
+    uploads: Array<{ filename: string; size: number; sourceIdentity?: string; }>,
+) {
+    if (!isGifVaultAccountCurrent(accountId))
+        throw new DOMException("The Discord account changed.", "AbortError");
+    const policy = resolveGifRestoreUploadLimit(channelId, accountId);
+    assertGifRestoreDestination(channelId);
+    return uploads.flatMap(upload => {
+        const failure = getGifRestoreUploadSizeError(upload.filename, upload.size, policy);
+        return failure
+            ? [{ sourceIdentity: upload.sourceIdentity, failure }]
+            : [];
+    });
+}
+
+function assertRestoreUploadDescriptorWithinLimit(
+    channelId: string,
+    accountId: string,
+    upload: RestoreUploadDescriptor,
+) {
+    const [rejection] = getRestoreUploadLimitFailures(channelId, accountId, [{
+        filename: upload.filename,
+        size: upload.size,
+        sourceIdentity: upload.manifestKey,
+    }]);
+    if (rejection) throw rejection.failure;
+}
+
+function assertRestoreUploadBatchWithinLimit(
+    channelId: string,
+    accountId: string,
+    batch: Array<{ file: File; sourceIdentity?: string; }>,
+) {
+    const failures = getRestoreUploadLimitFailures(
+        channelId,
+        accountId,
+        batch.map(({ file, sourceIdentity }) => ({
+            filename: file.name,
+            size: file.size,
+            sourceIdentity,
+        })),
+    );
+    if (failures.length)
+        throw new RestoreUploadBatchFailure(
+            failures[0].failure.message,
+            failures,
+        );
+}
+
+function getRestoreUploadBatchDiagnostics(
+    channelId: string,
+    accountId: string,
+    batch: Array<{ file: File; }>,
+) {
+    const policy = resolveGifRestoreUploadLimit(channelId, accountId);
+    const discordLimit = policy.discord.status === "verified"
+        ? `${policy.discord.bytes} bytes`
+        : "unavailable (not verified)";
+    return batch.map(({ file }) =>
+        `"${file.name}": ${file.size} bytes (GIF Vault local ceiling ${policy.localSafetyBytes} bytes; Discord-reported allowance ${discordLimit})`,
+    ).join("; ");
+}
+
+function getAttributedRestoreUploadFailures(error: unknown) {
+    return error instanceof RestoreUploadBatchFailure
+        ? error.failures
+        : [];
+}
+
+function reportAttributedRestoreUploadFailures(
+    error: unknown,
+    uploads: RestoreUploadDescriptor[],
+    onFileError?: (upload: RestoreUploadDescriptor, error: unknown) => void,
+) {
+    for (const { sourceIdentity, failure } of getAttributedRestoreUploadFailures(error)) {
+        if (!sourceIdentity) continue;
+        const upload = uploads.find(candidate => candidate.manifestKey === sourceIdentity);
+        if (upload) onFileError?.(upload, failure);
+    }
 }
 
 async function readGifFolderFileBytes(
@@ -101,25 +224,14 @@ async function readGifFolderFileBytes(
     filename: string,
     expectedSize?: number,
     maxBytes = MAX_RESTORE_FILE_BYTES,
+    fileSnapshot?: File,
 ) {
-    if (typeof directory === "object" && "kind" in directory && directory.kind === "files") {
-        const file = directory.files[filename];
-        if (!file) throw new Error(`The GIF backup file "${filename}" could not be found.`);
-        if (file.size > maxBytes)
-            throw new Error(`"${filename}" exceeds the restore file read limit.`);
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        if (bytes.byteLength !== file.size)
-            throw new Error(`"${filename}" changed size while restore was in progress.`);
-        if (expectedSize !== undefined && bytes.byteLength !== expectedSize)
-            throw new Error(`"${filename}" has a size that does not match its manifest.`);
-        return bytes;
-    }
     if (typeof directory !== "string") {
-        const handle = await directory.getFileHandle(filename);
-        const file = await handle.getFile();
+        const file = fileSnapshot ?? await getGifFolderFileSnapshot(directory, filename);
         if (file.size > maxBytes)
-            throw new Error(`"${filename}" exceeds the restore file read limit.`);
-        const bytes = new Uint8Array(await file.arrayBuffer());
+            throw new Error(`"${filename}" exceeds the local restore resource limit.`);
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
         if (bytes.byteLength !== file.size)
             throw new Error(`"${filename}" changed size while restore was in progress.`);
         if (expectedSize !== undefined && bytes.byteLength !== expectedSize)
@@ -132,6 +244,18 @@ async function readGifFolderFileBytes(
     if (!(bytes instanceof Uint8Array))
         throw new Error("The native GIF backup returned invalid file bytes.");
     return bytes;
+}
+
+async function getGifFolderFileSnapshot(
+    directory: Exclude<GifFolderDirectory, string>,
+    filename: string,
+) {
+    if ("kind" in directory && directory.kind === "files") {
+        const file = directory.files[filename];
+        if (!file) throw new Error(`The GIF backup file "${filename}" could not be found.`);
+        return file;
+    }
+    return await (await directory.getFileHandle(filename)).getFile();
 }
 
 export async function readGifFolderManifest(directory: GifFolderDirectory) {
@@ -203,14 +327,13 @@ async function listGifFolderFilenames(directory: GifFolderDirectory, manifestFil
     return filenames;
 }
 
-async function getGifFolderFileSize(directory: GifFolderDirectory, filename: string) {
-    if (typeof directory === "object" && "kind" in directory && directory.kind === "files") {
-        const file = directory.files[filename];
-        if (!file) throw new Error(`The GIF backup file "${filename}" could not be found.`);
-        return file.size;
-    }
+async function getGifFolderFileSize(
+    directory: GifFolderDirectory,
+    filename: string,
+    fileSnapshot?: File,
+) {
     if (typeof directory !== "string") {
-        const file = await (await directory.getFileHandle(filename)).getFile();
+        const file = fileSnapshot ?? await getGifFolderFileSnapshot(directory, filename);
         return file.size;
     }
     if (!Native) throw new Error("Native GIF folder access is unavailable.");
@@ -248,11 +371,14 @@ async function createRestoreUploadDescriptor(
     expectedSize?: number,
     expectedSha256?: string,
 ): Promise<RestoreUploadDescriptor> {
-    const size = await getGifFolderFileSize(directory, filename);
+    const fileSnapshot = typeof directory === "string"
+        ? undefined
+        : await getGifFolderFileSnapshot(directory, filename);
+    const size = await getGifFolderFileSize(directory, filename, fileSnapshot);
     if (!Number.isSafeInteger(size) || size <= 0)
         throw new Error(`"${filename}" is empty or could not be read.`);
     if (size > MAX_RESTORE_FILE_BYTES)
-        throw new Error(`"${filename}" exceeds the 25 MB restore file limit.`);
+        throw new Error(`"${filename}" exceeds the local restore resource limit.`);
     if (expectedSize !== undefined && size !== expectedSize)
         throw new Error(`"${filename}" has a size that does not match its manifest.`);
 
@@ -262,29 +388,50 @@ async function createRestoreUploadDescriptor(
         size,
         getSha256: async () => {
             if (descriptor.sha256) return descriptor.sha256;
-            const bytes = await readGifFolderFileBytes(directory, filename, size);
+            const bytes = await readGifFolderFileBytes(
+                directory,
+                filename,
+                size,
+                MAX_RESTORE_FILE_BYTES,
+                fileSnapshot,
+            );
             try {
                 if (bytes.byteLength !== size)
                     throw new Error(`"${filename}" changed size while restore was in progress.`);
-                await validateRestoreMediaBytes(bytes, expectedSize, expectedSha256);
-                descriptor.sha256 = await computeGifSha256(bytes);
-                return descriptor.sha256;
+                const { sha256 } = await validateAndHashRestoreMediaBytes(
+                    bytes,
+                    expectedSize,
+                    expectedSha256,
+                );
+                descriptor.sha256 = sha256;
+                return sha256;
             } finally {
                 bytes.fill(0);
             }
         },
         readFile: async () => {
-            const bytes = await readGifFolderFileBytes(directory, filename, size);
+            const bytes = await readGifFolderFileBytes(
+                directory,
+                filename,
+                size,
+                MAX_RESTORE_FILE_BYTES,
+                fileSnapshot,
+            );
             try {
                 if (bytes.byteLength !== size)
                     throw new Error(`"${filename}" changed size while restore was in progress.`);
-                const extension = await validateRestoreMediaBytes(
+                const { extension, sha256 } = await validateAndHashRestoreMediaBytes(
                     bytes,
                     expectedSize,
                     expectedSha256,
                 );
-                descriptor.sha256 = await computeGifSha256(bytes);
+                descriptor.sha256 = sha256;
                 const normalizedFilename = filename.replace(/\.[^.]+$/, `.${extension}`);
+                if (
+                    fileSnapshot &&
+                    normalizedFilename === fileSnapshot.name &&
+                    fileSnapshot.type === MIME_TYPES[extension]
+                ) return fileSnapshot;
                 return new File([bytes as Uint8Array<ArrayBuffer>], normalizedFilename, {
                     type: MIME_TYPES[extension],
                 });
@@ -735,6 +882,7 @@ async function uploadGifBatchToChannel(
         if (signal.aborted) throw new DOMException("The restore was cancelled.", "AbortError");
         if (!isGifVaultAccountCurrent(accountId))
             throw new DOMException("The Discord account changed.", "AbortError");
+        assertRestoreUploadBatchWithinLimit(channelId, accountId, batch);
         try {
             const response = (await withRestoreTimeout(
                 RestAPI.post({
@@ -763,6 +911,31 @@ async function uploadGifBatchToChannel(
             uploadedBatch = response.body.attachments;
             break;
         } catch (error) {
+            if (getRestoreHttpStatus(error) === 413) {
+                const policy = resolveGifRestoreUploadLimit(channelId, accountId);
+                const [onlyUpload] = batch;
+                if (batch.length === 1 && onlyUpload) {
+                    throw new RestoreUploadBatchFailure(
+                        `Discord rejected "${onlyUpload.file.name}" for file size with HTTP 413.`,
+                        [{
+                            sourceIdentity: onlyUpload.sourceIdentity,
+                            failure: new GifRestoreUploadFailure(
+                                "server-file-size",
+                                onlyUpload.file.name,
+                                onlyUpload.file.size,
+                                `Discord rejected "${onlyUpload.file.name}" for file size with HTTP 413.`,
+                                policy.discord.status === "verified" ? policy.discord.bytes : undefined,
+                                413,
+                            ),
+                        }],
+                    );
+                }
+                throw new Error(
+                    `Discord rejected a ${batch.length}-file attachment allocation for size with HTTP 413. ` +
+                    `The affected file could not be attributed. ${getRestoreUploadBatchDiagnostics(channelId, accountId, batch)}`,
+                    { cause: error },
+                );
+            }
             if (
                 attempt === 3 ||
                 signal.aborted ||
@@ -827,6 +1000,17 @@ async function uploadGifBatchToChannel(
             throw new DOMException("The Discord account changed.", "AbortError");
         if (signal.aborted)
             throw new DOMException("The restore was cancelled.", "AbortError");
+        if (putResponse.status === 413) {
+            const policy = resolveGifRestoreUploadLimit(channelId, accountId);
+            throw new GifRestoreUploadFailure(
+                "server-file-size",
+                upload.file.name,
+                upload.file.size,
+                `Discord rejected "${upload.file.name}" for file size with HTTP 413.`,
+                policy.discord.status === "verified" ? policy.discord.bytes : undefined,
+                413,
+            );
+        }
         if (!putResponse.ok)
             throw new Error(`Failed to upload ${upload.file.name}: HTTP ${putResponse.status}`);
 
@@ -849,7 +1033,24 @@ async function uploadGifBatchToChannel(
             if (!uploadController.signal.aborted)
                 uploadController.abort(error);
         }
-        await Promise.allSettled(uploadRequests);
+        const settledUploads = await Promise.allSettled(uploadRequests);
+        const sizeFailures = settledUploads.flatMap((result, index) => {
+            const request = allocationRequests[index];
+            return result.status === "rejected" &&
+                result.reason instanceof GifRestoreUploadFailure &&
+                result.reason.reason === "server-file-size" &&
+                request
+                ? [{
+                    sourceIdentity: request.upload.sourceIdentity,
+                    failure: result.reason,
+                }]
+                : [];
+        });
+        if (sizeFailures.length)
+            throw new RestoreUploadBatchFailure(
+                `Discord rejected ${sizeFailures.length} upload${sizeFailures.length === 1 ? "" : "s"} for file size with HTTP 413.`,
+                sizeFailures,
+            );
         throw error;
     }
 
@@ -868,7 +1069,7 @@ async function uploadGifBatchToChannel(
         throw new DOMException("The Discord account changed.", "AbortError");
     if (signal.aborted)
         throw new DOMException("The restore was cancelled.", "AbortError");
-    assertGifRestoreDestination(channelId);
+    assertRestoreUploadBatchWithinLimit(channelId, accountId, batch);
     const nonce = uniqueId();
     await publication.beforePublish(
         nonce,
@@ -883,7 +1084,7 @@ async function uploadGifBatchToChannel(
             throw new DOMException("The Discord account changed.", "AbortError");
         if (signal.aborted)
             throw new DOMException("The restore was cancelled.", "AbortError");
-        assertGifRestoreDestination(channelId);
+        assertRestoreUploadBatchWithinLimit(channelId, accountId, batch);
     } catch (error) {
         await publication.rejected(nonce);
         throw error;
@@ -921,10 +1122,36 @@ async function uploadGifBatchToChannel(
             "Discord restore message creation timed out.",
         )) as typeof message;
     } catch (error) {
+        const status = getRestoreHttpStatus(error);
         if (isDefiniteMessageCreateRejection(error))
             await publication.rejected(nonce);
         else
             await publication.uncertain(nonce);
+        if (status === 413) {
+            const policy = resolveGifRestoreUploadLimit(channelId, accountId);
+            const [onlyUpload] = batch;
+            if (batch.length === 1 && onlyUpload) {
+                throw new RestoreUploadBatchFailure(
+                    `Discord rejected "${onlyUpload.file.name}" for file size with HTTP 413.`,
+                    [{
+                        sourceIdentity: onlyUpload.sourceIdentity,
+                        failure: new GifRestoreUploadFailure(
+                            "server-file-size",
+                            onlyUpload.file.name,
+                            onlyUpload.file.size,
+                            `Discord rejected "${onlyUpload.file.name}" for file size with HTTP 413.`,
+                            policy.discord.status === "verified" ? policy.discord.bytes : undefined,
+                            413,
+                        ),
+                    }],
+                );
+            }
+            throw new Error(
+                `Discord rejected a ${batch.length}-file message for size with HTTP 413. ` +
+                `The affected file could not be attributed. ${getRestoreUploadBatchDiagnostics(channelId, accountId, batch)}`,
+                { cause: error },
+            );
+        }
         throw error;
     }
 
@@ -988,14 +1215,31 @@ export async function uploadGifFilesToChannel(
     accountId = getCurrentGifVaultAccountId(),
     onFileStart?: (upload: RestoreUploadDescriptor) => void,
 ) {
+    if (!uploads.length)
+        return [];
     if (!accountId)
         throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
+    if (!isGifVaultAccountCurrent(accountId))
+        throw new DOMException("The Discord account changed.", "AbortError");
     assertGifRestoreDestination(channelId);
     const uploaded: UploadedGifFile[] = [];
     let readErrors = 0;
-    await processRestoreUploadBatches(
+    const uploadPolicy = resolveGifRestoreUploadLimit(channelId, accountId);
+    const { eligible: eligibleUploads, rejected } = partitionGifRestoreUploadsByLimit(
         uploads,
+        uploadPolicy,
+    );
+    for (const { upload, error } of rejected) {
+        readErrors++;
+        onFileError?.(upload, error);
+        onProgress(uploaded.length + readErrors);
+    }
+    await processRestoreUploadBatches(
+        eligibleUploads,
         upload => {
+            if (!isGifVaultAccountCurrent(accountId))
+                throw new DOMException("The Discord account changed.", "AbortError");
+            assertRestoreUploadDescriptorWithinLimit(channelId, accountId, upload);
             onFileStart?.(upload);
             return upload.readFile();
         },
@@ -1029,19 +1273,27 @@ export async function uploadGifFilesToChannel(
                 if (
                     !(error instanceof AmbiguousAttachmentMappingError) ||
                     error.messageCreated
-                ) throw error;
+                ) {
+                    reportAttributedRestoreUploadFailures(error, uploads, onFileError);
+                    throw error;
+                }
                 for (const upload of prepared) {
                     if (signal.aborted)
                         throw new DOMException("The restore was cancelled.", "AbortError");
-                    await uploadGifBatchToChannel(
-                        channelId,
-                        [upload],
-                        signal,
-                        completed => onProgress(completed + readErrors),
-                        uploaded,
-                        accountId,
-                        publication,
-                    );
+                    try {
+                        await uploadGifBatchToChannel(
+                            channelId,
+                            [upload],
+                            signal,
+                            completed => onProgress(completed + readErrors),
+                            uploaded,
+                            accountId,
+                            publication,
+                        );
+                    } catch (fallbackError) {
+                        reportAttributedRestoreUploadFailures(fallbackError, uploads, onFileError);
+                        throw fallbackError;
+                    }
                 }
             }
         },
@@ -1108,6 +1360,11 @@ export async function restoreGifFolder(
             originalTotal: 0,
             entries: [],
             sourceCounts: { link: 0, checkpoint: 0, upload: 0, unclassified: 0 },
+            limitFailureCounts: {
+                localResourceLimit: 0,
+                verifiedDiscordLimit: 0,
+                serverFileSize: 0,
+            },
             existing: 0,
             merged: 0,
             uploaded: 0,
@@ -1132,6 +1389,7 @@ export async function restoreGifFolder(
             { sourceKey, outcome: "unprocessed" },
         ]),
     );
+    const uploadFailureReasons = new Map<string, GifRestoreUploadFailureReason>();
     const importKeyBySource = new Map<string, string>();
     const uploadDescriptorBySource = new Map<string, string>();
     const sourceMetadataByKey = new Map<
@@ -1173,6 +1431,21 @@ export async function restoreGifFolder(
         const existing = countOutcomes("existing");
         const merged = countOutcomes("repaired");
         const added = countOutcomes("added");
+        const countFailedForReason = (reason: GifRestoreUploadFailureReason) =>
+            entries.filter(entry =>
+                entry.outcome === "failed" &&
+                uploadFailureReasons.get(entry.sourceKey) === reason,
+            ).length;
+        const limitFailureCounts = {
+            localResourceLimit: countFailedForReason("local-resource-limit"),
+            verifiedDiscordLimit: countFailedForReason("discord-upload-limit"),
+            serverFileSize: countFailedForReason("server-file-size"),
+        };
+        if (
+            limitFailureCounts.localResourceLimit +
+            limitFailureCounts.verifiedDiscordLimit +
+            limitFailureCounts.serverFileSize > errors
+        ) throw new Error("GIF Vault restore limit-failure counts exceed failed entries.");
         if (
             added + existing + merged + skipped + missingMedia + errors +
             unknown + unprocessed !== originalKeys.size ||
@@ -1185,6 +1458,7 @@ export async function restoreGifFolder(
             originalTotal: originalKeys.size,
             entries,
             sourceCounts,
+            limitFailureCounts,
             existing,
             merged,
             uploaded,
@@ -1214,7 +1488,10 @@ export async function restoreGifFolder(
         outcome: GifFolderRestoreDisposition,
     ) => {
         const entry = entryStates.get(sourceKey);
-        if (entry) entry.outcome = outcome;
+        if (entry) {
+            entry.outcome = outcome;
+            if (outcome !== "failed") uploadFailureReasons.delete(sourceKey);
+        }
     };
     const getSourceMetadata = (
         key: string,
@@ -1288,9 +1565,14 @@ export async function restoreGifFolder(
     const setUploadOutcomeForDescriptor = (
         descriptorKey: string,
         outcome: GifFolderRestoreDisposition,
+        error?: unknown,
     ) => {
-        for (const [sourceKey, sourceDescriptorKey] of uploadDescriptorBySource)
-            if (sourceDescriptorKey === descriptorKey) setOutcome(sourceKey, outcome);
+        for (const [sourceKey, sourceDescriptorKey] of uploadDescriptorBySource) {
+            if (sourceDescriptorKey !== descriptorKey) continue;
+            setOutcome(sourceKey, outcome);
+            if (outcome === "failed" && error instanceof GifRestoreUploadFailure)
+                uploadFailureReasons.set(sourceKey, error.reason);
+        }
     };
     const createExpiredUpload = async (
         key: string,
@@ -1832,8 +2114,21 @@ export async function restoreGifFolder(
                     }),
                 publication,
                 (upload, error) => {
-                    setUploadOutcomeForDescriptor(upload.manifestKey, "failed");
-                    logger.error(`Could not validate restored GIF file "${upload.filename}"`, error);
+                    setUploadOutcomeForDescriptor(upload.manifestKey, "failed", error);
+                    const policy = resolveGifRestoreUploadLimit(channelId, accountId);
+                    const discordLimit = policy.discord.status === "verified"
+                        ? `${policy.discord.bytes} bytes`
+                        : "unavailable (not verified)";
+                    const applicableLimit = error instanceof GifRestoreUploadFailure &&
+                        error.limitBytes !== undefined
+                        ? `; rejection limit ${error.limitBytes} bytes`
+                        : "";
+                    logger.error(
+                        `GIF Vault could not complete upload for "${upload.filename}" ` +
+                        `(size ${upload.size} bytes; local ceiling ${policy.localSafetyBytes} bytes; ` +
+                        `Discord-reported allowance ${discordLimit}${applicableLimit})`,
+                        error,
+                    );
                 },
                 accountId,
                 upload => startedUploads.add(upload.manifestKey),

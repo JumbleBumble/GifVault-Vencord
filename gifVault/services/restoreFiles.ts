@@ -5,16 +5,25 @@
  */
 
 import {
+    MAX_RESTORE_BATCH_COUNT,
+    MAX_RESTORE_BATCH_MEMORY_BYTES,
+    MAX_RESTORE_FILE_BYTES,
+    MAX_RESTORE_LARGE_SINGLETON_MEMORY_BYTES,
+    RESTORE_MEMORY_ESTIMATE_MULTIPLIER,
+} from "../data/restoreLimits";
+import {
     type GifFolderFileDirectory,
     type GifFolderManifest,
     parseGifFolderManifest,
 } from "../data/types";
 
-export const MAX_RESTORE_FILE_BYTES = 25 * 1024 * 1024;
+export {
+    MAX_RESTORE_BATCH_COUNT,
+    MAX_RESTORE_BATCH_MEMORY_BYTES,
+    MAX_RESTORE_FILE_BYTES,
+    MAX_RESTORE_LARGE_SINGLETON_MEMORY_BYTES,
+};
 export const MAX_RESTORE_FILE_COUNT = 50_000;
-export const MAX_RESTORE_BATCH_COUNT = 10;
-export const MAX_RESTORE_BATCH_MEMORY_BYTES = 128 * 1024 * 1024;
-const RESTORE_MEMORY_ESTIMATE_MULTIPLIER = 5;
 
 export interface GifFolderManifestCandidate {
     filename: string;
@@ -120,10 +129,19 @@ export function createRestoreUploadBatches<T extends { size: number }>(uploads: 
             !Number.isSafeInteger(upload.size) ||
             upload.size <= 0 ||
             upload.size > MAX_RESTORE_FILE_BYTES
-        ) throw new Error("A restore file is empty or exceeds the 25 MB per-file limit.");
+        ) throw new Error("A restore file is empty or exceeds the local restore resource limit.");
         const cost = upload.size * RESTORE_MEMORY_ESTIMATE_MULTIPLIER;
-        if (cost > MAX_RESTORE_BATCH_MEMORY_BYTES)
+        if (cost > MAX_RESTORE_LARGE_SINGLETON_MEMORY_BYTES)
             throw new Error("A restore file exceeds the in-flight memory limit.");
+        if (cost > MAX_RESTORE_BATCH_MEMORY_BYTES) {
+            if (batch.length) {
+                batches.push(batch);
+                batch = [];
+                estimatedBytes = 0;
+            }
+            batches.push([upload]);
+            continue;
+        }
         if (
             batch.length === MAX_RESTORE_BATCH_COUNT ||
             estimatedBytes + cost > MAX_RESTORE_BATCH_MEMORY_BYTES

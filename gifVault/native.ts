@@ -10,6 +10,7 @@ import path from "node:path";
 
 import { dialog, IpcMainInvokeEvent } from "electron";
 
+import { MAX_NATIVE_RESTORE_FILE_BYTES } from "./data/restoreLimits";
 import { normalizeGifVaultFilename } from "./data/types";
 
 interface AuthorizedFolder {
@@ -500,7 +501,11 @@ export async function readFileBytes(
         const buffer = await fs.readFile(filePath);
         return Uint8Array.from(buffer);
     }
-    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > 25 * 1024 * 1024)
+    if (
+        !Number.isSafeInteger(maxBytes) ||
+        maxBytes <= 0 ||
+        maxBytes > MAX_NATIVE_RESTORE_FILE_BYTES
+    )
         throw new Error("GIF Vault restore byte limit is invalid.");
 
     const file = await fs.open(filePath, "r");
@@ -508,7 +513,7 @@ export async function readFileBytes(
         const stat = await file.stat();
         if (!stat.isFile())
             throw new Error("The GIF Vault restore target is not a regular file.");
-        if (stat.size > maxBytes)
+        if (!Number.isSafeInteger(stat.size) || stat.size <= 0 || stat.size > maxBytes)
             throw new Error("The GIF Vault restore file exceeds its byte limit.");
 
         const buffer = Buffer.allocUnsafe(stat.size + 1);

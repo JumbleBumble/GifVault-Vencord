@@ -4,19 +4,27 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import ErrorBoundary from "@components/ErrorBoundary";
 import { Paragraph } from "@components/Paragraph";
 import { RenderModalProps } from "@vencord/discord-types";
 import {
     ChannelStore,
     closeModal,
     ConfirmModal,
+    GuildStore,
     Modal,
     openModal,
+    PermissionStore,
     TextInput,
+    UserStore,
     useState,
+    useStateFromStores,
 } from "@webpack/common";
 
-import { getGifRestoreDestinationError } from "../services/restore";
+import {
+    getGifRestoreDestinationError,
+    resolveGifRestoreUploadLimit,
+} from "../services/restore";
 
 const ownedGifVaultDialogs = new Map<string, { key: string; accountId?: string }>();
 
@@ -107,80 +115,138 @@ export function askAboutUnresolvedGifUpload(filename: string, accountId?: string
     });
 }
 
-function GifRestoreChannelModal({
-    modalProps,
-    initialChannelId,
-    onProceed,
-    onCancel,
-}: {
-    modalProps: RenderModalProps;
-    initialChannelId: string;
-    onProceed: (channelId: string) => void;
-    onCancel: () => void;
-}) {
-    const [channelId, setChannelId] = useState(initialChannelId);
-
-    const validChannelId = /^\d{17,20}$/.test(channelId.trim());
-    const channel = validChannelId ? ChannelStore.getChannel(channelId.trim()) : undefined;
-    const destinationError =
-        channel && validChannelId
-            ? getGifRestoreDestinationError(channelId.trim())
-            : undefined;
-    const canRestore = !!channel && !destinationError;
-
-    return (
-        <Modal
-            {...modalProps}
-            title="Choose an upload channel"
-            actions={[
-                {
-                    text: "Cancel",
-                    variant: "secondary",
-                    onClick: onCancel,
-                },
-                {
-                    text: "Proceed with restore",
-                    variant: "primary",
-                    onClick: () => onProceed(channelId.trim()),
-                    disabled: !canRestore,
-                },
-            ]}
-        >
-            <div className="vc-gif-vault-backupSettings">
-                <Paragraph>
-                    Enter the ID of a channel in an empty private server or a DM channel ID
-                    (including a bot's DMs, which I'd recommend).
-                </Paragraph>
-                <Paragraph>
-                    GIF Vault creates real Discord messages containing uploaded files. They are
-                    visible to destination participants, and attachments must remain accessible.
-                    Never delete the server, channel, or restore messages.
-                </Paragraph>
-                <Paragraph>
-                    You can use <code>/uploadgifshere</code> in a channel first instead of entering
-                    an ID here. Run it before opening Restore GIFs from Folder again.
-                </Paragraph>
-                <Paragraph>
-                    Uploading many GIFs may take time and may temporarily trigger Discord rate
-                    limits. Try not to send other messages until the restore finishes.
-                </Paragraph>
-                <TextInput
-                    value={channelId}
-                    onChange={setChannelId}
-                    placeholder="Discord channel ID"
-                    aria-label="Discord upload channel ID"
-                />
-                {validChannelId && !channel && (
-                    <Paragraph>
-                        This channel was not found. Check the channel ID and make sure Discord can
-                        access it.
-                    </Paragraph>
-                )}
-                {channel && destinationError && <Paragraph>{destinationError}</Paragraph>}
-            </div>
-        </Modal>
-    );
+function formatGifRestoreBytes(bytes: number) {
+    const units = ["B", "KiB", "MiB", "GiB"];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+    }
+    return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value)} ${units[unit]}`;
 }
+
+const GifRestoreChannelModal = ErrorBoundary.wrap(
+    ({
+        modalProps,
+        initialChannelId,
+        accountId,
+        onProceed,
+        onCancel,
+    }: {
+        modalProps: RenderModalProps;
+        initialChannelId: string;
+        accountId?: string;
+        onProceed: (channelId: string) => void;
+        onCancel: () => void;
+    }) => {
+        const [channelId, setChannelId] = useState(initialChannelId);
+
+        const trimmedChannelId = channelId.trim();
+        const validChannelId = /^\d{17,20}$/.test(trimmedChannelId);
+        const channel = validChannelId ? ChannelStore.getChannel(trimmedChannelId) : undefined;
+        const { destinationError, uploadPolicy } = useStateFromStores(
+            [ChannelStore, GuildStore, PermissionStore, UserStore],
+            () => ({
+                destinationError: validChannelId
+                    ? getGifRestoreDestinationError(trimmedChannelId)
+                    : undefined,
+                uploadPolicy: resolveGifRestoreUploadLimit(trimmedChannelId, accountId),
+            }),
+            [trimmedChannelId, accountId],
+            (previous, current) =>
+                previous.destinationError === current.destinationError &&
+                previous.uploadPolicy.localSafetyBytes === current.uploadPolicy.localSafetyBytes &&
+                previous.uploadPolicy.effectiveBytes === current.uploadPolicy.effectiveBytes &&
+                previous.uploadPolicy.discord.status === current.uploadPolicy.discord.status &&
+                (previous.uploadPolicy.discord.status === "verified"
+                    ? current.uploadPolicy.discord.status === "verified" &&
+                        previous.uploadPolicy.discord.bytes === current.uploadPolicy.discord.bytes
+                    : current.uploadPolicy.discord.status === "unknown" &&
+                        previous.uploadPolicy.discord.reason === current.uploadPolicy.discord.reason),
+        );
+        const effectiveLimit =
+            uploadPolicy.discord.status === "verified"
+                ? uploadPolicy.effectiveBytes === undefined
+                    ? "Unavailable"
+                    : formatGifRestoreBytes(uploadPolicy.effectiveBytes)
+                : "Unknown (Discord limit not verified)";
+        const canRestore = !!channel && !destinationError;
+
+        return (
+            <Modal
+                {...modalProps}
+                title="Choose an upload channel"
+                actions={[
+                    {
+                        text: "Cancel",
+                        variant: "secondary",
+                        onClick: onCancel,
+                    },
+                    {
+                        text: "Proceed with restore",
+                        variant: "primary",
+                        onClick: () => onProceed(trimmedChannelId),
+                        disabled: !canRestore,
+                    },
+                ]}
+            >
+                <div className="vc-gif-vault-backupSettings">
+                    <Paragraph>
+                        Enter the ID of a channel in an empty private server or a DM channel ID
+                        (including a bot's DMs, which I'd recommend).
+                    </Paragraph>
+                    <Paragraph>
+                        GIF Vault creates real Discord messages containing uploaded files. They are
+                        visible to destination participants, and attachments must remain accessible.
+                        Never delete the server, channel, or restore messages.
+                    </Paragraph>
+                    <Paragraph>
+                        You can use <code>/uploadgifshere</code> in a channel first instead of entering
+                        an ID here. Run it before opening Restore GIFs from Folder again.
+                    </Paragraph>
+                    <Paragraph>
+                        Uploading many GIFs may take time and may temporarily trigger Discord rate
+                        limits. Try not to send other messages until the restore finishes.
+                    </Paragraph>
+                    <TextInput
+                        value={channelId}
+                        onChange={setChannelId}
+                        placeholder="Discord channel ID"
+                        aria-label="Discord upload channel ID"
+                    />
+                    <Paragraph>
+                        <strong>Discord-reported per-file allowance:</strong>{" "}
+                        {uploadPolicy.discord.status === "verified"
+                            ? formatGifRestoreBytes(uploadPolicy.discord.bytes)
+                            : "Unavailable (not verified)"}
+                    </Paragraph>
+                    <Paragraph>
+                        <strong>GIF Vault local per-file ceiling:</strong>{" "}
+                        {formatGifRestoreBytes(uploadPolicy.localSafetyBytes)}
+                    </Paragraph>
+                    <Paragraph>
+                        <strong>Effective permitted file size:</strong> {effectiveLimit}
+                    </Paragraph>
+                    {uploadPolicy.discord.status === "unknown" && (
+                        <Paragraph>
+                            Upload attempts are capped at the local ceiling. Discord may still reject
+                            an upload.
+                        </Paragraph>
+                    )}
+                    {validChannelId && !channel && (
+                        <Paragraph>
+                            This channel was not found. Check the channel ID and make sure Discord can
+                            access it.
+                        </Paragraph>
+                    )}
+                    {channel && destinationError && <Paragraph>{destinationError}</Paragraph>}
+                </div>
+            </Modal>
+        );
+    },
+    { noop: false },
+);
 
 export function askForGifRestoreChannel(initialChannelId: string, accountId?: string) {
     return new Promise<string | undefined>(resolve => {
@@ -197,6 +263,7 @@ export function askForGifRestoreChannel(initialChannelId: string, accountId?: st
             <GifRestoreChannelModal
                 modalProps={modalProps}
                 initialChannelId={initialChannelId}
+                accountId={accountId}
                 onProceed={channelId => {
                     settle(channelId);
                     modalProps.onClose();
