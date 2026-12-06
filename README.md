@@ -1,3 +1,7 @@
+<p align="center">
+  <img width="691" alt="GIF Vault Preview" src="https://github.com/user-attachments/assets/78cb540a-a7d9-456e-ab7b-0c9093bb74a3" />
+</p>
+
 # GIF Vault for Vencord
 
 **GIF Vault** is a Vencord plugin for organizing Discord GIF favorites into folders, searching and sorting your collection, previewing GIFs fullscreen, downloading all your Discord GIF favorites to your PC, and backing up or sharing your collection with flexible import and export options.
