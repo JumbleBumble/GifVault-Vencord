@@ -2,6 +2,8 @@
 
 **GIF Vault** is a Vencord plugin for organizing Discord GIF favorites into folders, searching and sorting your collection, previewing GIFs fullscreen, downloading all your Discord GIF favorites to your PC, and backing up or sharing your collection with flexible import and export options.
 
+GIF Vault also extends Discord's native GIF favorites to support **MP4 videos, images, and other media formats**, with those saved favorites accessible even outside Vencord.
+
 Open Discord's GIF picker, switch to **Favorites**, and select **Organize favorites** to open GIF Vault for the current chat. Your folder organization is stored separately from Discord's favorites, while GIF Vault works directly with the GIFs you have favorited.
 
 ## Quick start
@@ -14,6 +16,7 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 ## Why use GIF Vault?
 
 - Turn an unorganized Discord GIF favorite list into searchable, filterable folders.
+- Favorite MP4 videos and images beyond Discord's standard favoriting capabilities.
 - Find a GIF quickly by title or source, sort it, and preview it before sending.
 - Keep GIF collections portable across Discord accounts with JSON backups and folder exports.
 - Recover locally saved GIF collections when Discord CDN links expire or become unavailable.
@@ -31,7 +34,7 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - Search GIF favorites by custom title or source URL.
 - Sort by title in either direction or by newest/oldest favorite.
 - Choose compact or large GIF tiles for your preferred viewing size.
-- Right-click GIFs in supported Discord contexts and use **Add to GIF Vault** to favorite and assign a GIF directly to one of your folders.
+- Right-click supported GIFs, videos, images, media links, and embedded previews to save them to your native Discord favorites using the context menu and assign them to a folder using **Add to GIF Vault**.
 - Fully maximizable GifVault window to make selecting, organizing and sorting your GIFs easier.
 - GIF previews automatically try alternate source URLs and show an unavailable state when a preview cannot be loaded.
 

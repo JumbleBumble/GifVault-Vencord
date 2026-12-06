@@ -25,6 +25,10 @@ import { closeGifVaultRestoreDialogs } from "./components/GifRestoreDialogs";
 import { GifVaultBackupSettings } from "./components/GifVaultBackupSettings";
 import { SafeGifVaultModal } from "./components/GifVaultModal";
 import {
+    type GifVaultContextMenuMediaProps,
+    resolveGifVaultContextMedia,
+} from "./data/contextMenuMedia";
+import {
     cacheGifVaultFolders,
     clearGifVaultFolderCache,
     getCachedGifVaultFolders,
@@ -153,15 +157,6 @@ function openGifVault() {
     } catch (error) {
         gifVaultModalOpen = false;
         throw error;
-    }
-}
-
-function isGifLikeUrl(value: unknown): boolean {
-    if (typeof value !== "string") return false;
-    try {
-        return /\.(?:gif|gifv|webp|mp4|webm)$/i.test(new URL(value).pathname);
-    } catch {
-        return false;
     }
 }
 
@@ -308,49 +303,36 @@ async function addGifToFolder({
 
 const patchGifContextMenu: NavContextMenuPatchCallback = (
     children,
-    props: {
-        target?: HTMLElement & { currentSrc?: string; src?: string; };
-        src?: string;
-        favoriteableType?: string;
-        favoriteableId?: string;
-        itemHref?: string;
-        itemSrc?: string;
-        mediaItem?: {
-            url?: string;
-            src?: string;
-            contentType?: string;
-            width?: number;
-            height?: number;
-        };
-    } = {},
+    props: GifVaultContextMenuMediaProps & { target?: HTMLElement; } = {},
 ) => {
-    const {
-        target,
+    const { target } = props;
+    const favoriteableType = props.favoriteableType ?? target?.dataset.type;
+    const embeddedVideos = target instanceof HTMLVideoElement
+        ? undefined
+        : target?.closest('[class*="embedVideo_"]')?.querySelectorAll("video");
+    const targetVideo = target instanceof HTMLVideoElement
+        ? target
+        : embeddedVideos?.length === 1
+            ? embeddedVideos[0]
+            : undefined;
+    const targetMediaType =
+        targetVideo
+            ? "VIDEO"
+            : target instanceof HTMLImageElement
+                ? "IMAGE"
+                : undefined;
+    const targetMediaUrl = targetVideo
+        ? targetVideo.currentSrc || targetVideo.src
+        : target instanceof HTMLImageElement
+            ? target.currentSrc || target.src
+            : undefined;
+    const media = resolveGifVaultContextMedia({
+        ...props,
         favoriteableType,
-        favoriteableId,
-        itemHref,
-        itemSrc,
-        mediaItem,
-        src,
-    } = props ?? {};
-    const gifUrl = [
-        src,
-        itemSrc,
-        itemHref,
-        mediaItem?.url,
-        mediaItem?.src,
-        favoriteableId,
-        target?.currentSrc,
-        target?.src,
-    ].find((value): value is string =>
-        typeof value === "string" && !!normalizeGifFavoriteKey(value),
-    );
-    const isGifLike =
-        favoriteableType === "gif" ||
-        target?.dataset.type === "gif" ||
-        /^(?:image\/(?:gif|webp)|video\/(?:mp4|webm))$/i.test(mediaItem?.contentType ?? "") ||
-        isGifLikeUrl(gifUrl);
-    if (!gifUrl || !isGifLike) return;
+        targetMediaType,
+        targetMediaUrl,
+    });
+    if (!media || !normalizeGifFavoriteKey(media.url)) return;
 
     const accountId = getCurrentGifVaultAccountId();
     if (!accountId || !isGifVaultAccountCurrent(accountId)) return;
@@ -368,16 +350,14 @@ const patchGifContextMenu: NavContextMenuPatchCallback = (
                     id={`vc-gif-vault-folder-${folder}`}
                     key={folder}
                     label={folder}
-                    action={() =>
-                        void addGifToFolder({
-                            gifUrl,
-                            folder,
-                            expectedAccountId: accountId,
-                            contentType: mediaItem?.contentType,
-                            width: mediaItem?.width,
-                            height: mediaItem?.height,
-                        })
-                    }
+                    action={() => void addGifToFolder({
+                        gifUrl: media.url,
+                        folder,
+                        expectedAccountId: accountId,
+                        contentType: media.contentType,
+                        width: media.width,
+                        height: media.height,
+                    })}
                 />
             ))}
         </Menu.MenuItem>,
