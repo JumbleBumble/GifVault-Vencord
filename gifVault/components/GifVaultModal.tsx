@@ -71,7 +71,8 @@ import {
     setLibraryGifTitle,
     setLibraryLayoutSize,
 } from "../services/libraryMutations";
-import { GifPreview, GifVaultCard } from "./GifVaultCard";
+import { clearGifPreviewSessions } from "../services/mediaPreview";
+import { GifSelectedPreview, GifVaultCard } from "./GifVaultCard";
 
 function TileSizeIcon({ size }: { size: GifTileSize }) {
     const tileCounts = {
@@ -155,12 +156,17 @@ function GifVaultModal({
     }, []);
 
     useEffect(() => {
+        return () => clearGifPreviewSessions();
+    }, []);
+
+    useEffect(() => {
         if (
             accountIdRef.current &&
-            currentAccountId &&
             accountIdRef.current !== currentAccountId
-        )
+        ) {
+            clearGifPreviewSessions();
             modalProps.onClose();
+        }
     }, [currentAccountId]);
 
     useEffect(() => {
@@ -1082,7 +1088,10 @@ function GifVaultModal({
                                 title="View fullscreen"
                                 onClick={() => void openFullscreenPreview(randomDisplayGif)}
                             >
-                                <GifPreview gif={randomDisplayGif} resolveGifSrc />
+                                <GifSelectedPreview
+                                    gif={randomDisplayGif}
+                                    accountId={accountIdRef.current}
+                                />
                             </button>
                         ) : (
                             <div className="vc-gif-vault-previewPlaceholder" aria-hidden="true">
@@ -1437,6 +1446,7 @@ function GifVaultModal({
                                             <GifVaultCard
                                                 key={gif.key}
                                                 gif={gif}
+                                                accountId={accountIdRef.current}
                                                 assignedFolders={library.assignments[gif.key] ?? []}
                                                 folders={library.folders}
                                                 selected={randomGif?.key === gif.key}

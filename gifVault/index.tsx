@@ -13,6 +13,7 @@ import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import definePlugin, { OptionType } from "@utils/types";
 import {
+    FavoriteGIFProto,
     Menu,
     openModal,
     SelectedChannelStore,
@@ -195,20 +196,22 @@ async function addGifToFolder({
     width?: number;
     height?: number;
 }) {
-    const accountId = getCurrentGifVaultAccountId();
-    if (!accountId)
-        throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
-    if (accountId !== expectedAccountId)
-        throw new Error("The Discord account changed. Try again.");
     let favoritedForThisAction = false;
     try {
+        const accountId = getCurrentGifVaultAccountId();
+        if (!accountId)
+            throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
+        if (accountId !== expectedAccountId)
+            throw new Error("The Discord account changed. Try again.");
+
         const favoriteUrl = normalizeGifFavoriteKey(gifUrl);
         if (!favoriteUrl) throw new Error("The selected GIF URL is invalid.");
 
-        let gifKey = Object.entries(getNativeFavoriteMap()).find(
+        const existingFavorite = Object.entries(getNativeFavoriteMap()).find(
             ([key, value]) => isRecord(value) && getFavoriteIdentityUrl(key, value) === favoriteUrl,
-        )?.[0];
-        if (!gifKey) {
+        );
+        let nativeFavoriteCreated = false;
+        if (!existingFavorite) {
             if (!isGifVaultAccountCurrent(accountId))
                 throw new Error("The Discord account changed. Try again.");
             await UserSettingsActionCreators.FrecencyUserSettingsActionCreators.updateAsync(
@@ -226,20 +229,16 @@ async function addGifToFolder({
                             isRecord(value) &&
                             getFavoriteIdentityUrl(key, value) === favoriteUrl,
                     );
-                    if (existing) {
-                        gifKey = existing[0];
-                        return;
-                    }
+                    if (existing) return;
 
-                    gifKey = favoriteUrl;
-                    gifs[gifKey] = {
+                    gifs[favoriteUrl] = FavoriteGIFProto.create({
                         format: getGifFavoriteFormat(contentType, gifUrl),
                         src: gifUrl,
-                        url: favoriteUrl,
                         width: positiveDimensionOr32(width),
                         height: positiveDimensionOr32(height),
                         order: getNextFavoriteOrder(gifs),
-                    };
+                    });
+                    nativeFavoriteCreated = true;
                 },
                 0,
                 (error: unknown) => {
@@ -250,13 +249,14 @@ async function addGifToFolder({
                     });
                 },
             );
-            favoritedForThisAction = true;
         }
 
-        gifKey ??= favoriteUrl;
-        const resolvedGifKey = gifKey;
-        if (!resolvedGifKey)
-            throw new Error("The GIF favorite could not be identified.");
+        const nativeFavorite = Object.entries(getNativeFavoriteMap()).find(
+            ([key, value]) => isRecord(value) && getFavoriteIdentityUrl(key, value) === favoriteUrl,
+        );
+        if (!nativeFavorite)
+            throw new Error("Discord did not add the GIF to its favorite list.");
+        favoritedForThisAction = nativeFavoriteCreated;
         if (!isGifVaultAccountCurrent(accountId))
             throw new Error("The Discord account changed. Try again.");
         const library = readLibraryData(
@@ -265,23 +265,32 @@ async function addGifToFolder({
         if (!library.folders.includes(folder))
             throw new Error("The selected GIF Vault folder no longer exists.");
 
-        const assignments: Record<string, string[]> = Object.assign(
-            Object.create(null),
-            library.assignments,
-        );
-        assignments[resolvedGifKey] = [...new Set([...(assignments[resolvedGifKey] ?? []), folder])];
         await updateAccountScopedData(
             DATA_KEY,
             old => {
                 const latest = readLibraryData(old);
+                if (!latest.folders.includes(folder))
+                    throw new Error("The selected GIF Vault folder no longer exists.");
+                const currentFavorite = Object.entries(getNativeFavoriteMap()).find(
+                    ([key, value]) =>
+                        isRecord(value) && getFavoriteIdentityUrl(key, value) === favoriteUrl,
+                );
+                if (!currentFavorite)
+                    throw new Error("The GIF is no longer in Discord's favorite list.");
+                const currentGifKey = currentFavorite[0];
                 const folders = [...new Set([
-                    ...(latest.assignments[resolvedGifKey] ?? []),
+                    ...(latest.assignments[currentGifKey] ?? []),
                     folder,
                 ])];
-                return setLibraryGifFolders(latest, resolvedGifKey, folders);
+                const updated = setLibraryGifFolders(latest, currentGifKey, folders);
+                if (!updated.assignments[currentGifKey]?.includes(folder))
+                    throw new Error("The GIF could not be assigned to that folder.");
+                return updated;
             },
             accountId,
         );
+        if (!isGifVaultAccountCurrent(accountId))
+            throw new Error("The Discord account changed. Try again.");
         showToast({
             text: `Added GIF to ${folder}.`,
             variant: "success",

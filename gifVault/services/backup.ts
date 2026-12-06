@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { showToast, UserSettingsActionCreators } from "@webpack/common";
+import { FavoriteGIFProto, showToast, UserSettingsActionCreators } from "@webpack/common";
 
 import {
     cacheGifVaultFolders,
@@ -828,14 +828,14 @@ export async function importGifVaultBackupData(
 
                     if (Object.hasOwn(gifs, key))
                         throw new Error("A GIF favorite already uses this URL key.");
-                    gifs[key] = favorite;
+                    favorite.order = nextOrder++;
+                    gifs[key] = FavoriteGIFProto.create(favorite);
                     if (url) {
                         existingUrls.add(url);
                         existingUrlKeys.set(url, key);
                     }
                     nextImportedKeyRemap.set(key, key);
                     nextImportedKeyOutcomes.set(key, "added");
-                    favorite.order = nextOrder++;
                     added++;
                 }
 

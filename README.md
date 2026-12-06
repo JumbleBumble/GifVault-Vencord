@@ -42,6 +42,8 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - Send GIFs to the current channel and send as a Discord reply when a reply is pending.
 - Remove GIFs directly from your Discord favorites from within GIF Vault.
 - Open GIF Vault instantly with a customizable `Ctrl+Shift+G` keyboard shortcut.
+- Adaptive media loading reduces lag when opening GIF Vault and scrolling through large GIF collections.
+- Slow-loading GIFs automatically use cached static frame previews to improve responsiveness, while selected GIFs continue loading normally.
 
 ### Backup, export, and restore
 
@@ -56,6 +58,7 @@ Open Discord's GIF picker, switch to **Favorites**, and select **Organize favori
 - Cancel export or restore operations while they are running, while also being able to use discord normally while running.
 - Incremental folder exports reuse verified media files instead of downloading unchanged files again.
 - Repair existing expired favorites using recovered media while preserving their organization.
+- Automatically adapt restore uploads to Discord's file size limits based on Nitro subscriptions and server boost levels.
 
 ## Built for transferable GIF collections
 
