@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { FavoriteGIFProto, showToast, UserSettingsActionCreators } from "@webpack/common";
+import { showToast, UserSettingsActionCreators } from "@webpack/common";
 
+import { FavoriteGIFProto } from "../data/favoriteGifProto";
 import {
     cacheGifVaultFolders,
     getFavoriteIdentityUrl,

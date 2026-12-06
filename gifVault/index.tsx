@@ -13,7 +13,6 @@ import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import definePlugin, { OptionType } from "@utils/types";
 import {
-    FavoriteGIFProto,
     Menu,
     openModal,
     SelectedChannelStore,
@@ -28,6 +27,7 @@ import {
     type GifVaultContextMenuMediaProps,
     resolveGifVaultContextMedia,
 } from "./data/contextMenuMedia";
+import { FavoriteGIFProto } from "./data/favoriteGifProto";
 import {
     cacheGifVaultFolders,
     clearGifVaultFolderCache,
