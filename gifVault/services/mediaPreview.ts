@@ -163,6 +163,24 @@ let nextLeaseId = 1;
 let cachedBytes = 0;
 let queuePublishScheduled = false;
 
+export function getGifVideoPosterUrl(value: unknown) {
+    if (typeof value !== "string") return;
+    try {
+        const url = new URL(value);
+        const hostname = url.hostname.toLocaleLowerCase();
+        if (
+            (url.protocol !== "https:" && url.protocol !== "http:") ||
+            (hostname !== "media.discordapp.net" && !hostname.endsWith(".discordapp.net")) ||
+            !/\.(?:mp4|webm)$/i.test(url.pathname)
+        )
+            return;
+        url.searchParams.set("format", "webp");
+        return url.href;
+    } catch {
+        return;
+    }
+}
+
 function snapshot(session: Session): GifPreviewSnapshot {
     return {
         status: session.status,
@@ -632,6 +650,7 @@ function retryWithoutCors(session: Session) {
         video.removeAttribute("src");
         video.load();
         video.crossOrigin = null;
+        video.poster = getGifVideoPosterUrl(session.url) ?? "";
         video.src = session.url;
         video.load();
         const { sourceGeneration } = session;
@@ -712,6 +731,7 @@ function startSource(session: Session, url: string) {
         video.removeAttribute("src");
         video.load();
         video.crossOrigin = "anonymous";
+        video.poster = getGifVideoPosterUrl(url) ?? "";
         session.startedAt ??= performance.now();
         video.src = url;
         video.load();

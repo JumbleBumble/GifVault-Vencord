@@ -1366,7 +1366,7 @@ function GifVaultModal({
                                                     onChange={setFolderNameDraft}
                                                     placeholder="Folder name"
                                                     maxLength={32}
-                                                    inputClassName="vc-gif-vault-renameInput"
+                                                    className="vc-gif-vault-renameInput"
                                                 />
                                                 <button
                                                     type="button"

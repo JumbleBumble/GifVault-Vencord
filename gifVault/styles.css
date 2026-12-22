@@ -824,20 +824,32 @@
 }
 
 .vc-gif-vault-backupActions {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
     gap: 8px;
 }
 
-.vc-gif-vault-exportProgress {
+.vc-gif-vault-downloadOptions > label {
     align-items: center;
     display: flex;
     gap: 8px;
 }
 
+.vc-gif-vault-downloadOptions input[type="range"] {
+    flex: 1;
+    min-width: 140px;
+}
+
+.vc-gif-vault-exportProgress {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
 .vc-gif-vault-exportProgress progress {
     accent-color: var(--brand-500);
-    flex: 1;
+    flex: 1 1 100%;
     min-width: 100px;
 }
 

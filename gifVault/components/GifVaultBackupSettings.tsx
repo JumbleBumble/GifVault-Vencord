@@ -7,44 +7,58 @@
 import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { Paragraph } from "@components/Paragraph";
-import { showToast, useEffect, useRef, UserStore, useState, useStateFromStores } from "@webpack/common";
+import { confirmAction } from "@utils/discord";
+import {
+    showToast,
+    useEffect,
+    useRef,
+    UserStore,
+    useState,
+    useStateFromStores,
+} from "@webpack/common";
 
 import {
     type FileSystemDirectoryHandleWithPermission,
+    type GifFavoriteCompressionProgress,
     type GifFolderDirectory,
     type GifFolderExportProgress,
     type GifFolderRestoreProgress,
+    type GifVaultFfmpegSetupProgress,
+    type GifVaultFfmpegStatus,
     isGifFolderManifest,
     RESTORE_CHANNEL_KEY,
     type WindowWithDirectoryPicker,
 } from "../data/types";
 import { logger } from "../logger";
 import { Native } from "../nativeApi";
-import {
-    getAccountScopedData,
-    setAccountScopedData,
-} from "../services/accountStorage";
+import { getAccountScopedData, setAccountScopedData } from "../services/accountStorage";
 import {
     exportFavoriteGifsToFolder,
     exportFavoriteGifsToNativeFolder,
     exportGifVaultBackup,
     importGifVaultBackup,
+    removeUnavailableFavorite,
 } from "../services/backup";
 import {
     cancelGifVaultOperation,
     finishGifVaultOperation,
     getGifVaultOperation,
+    getGifVaultOperationProgressSnapshot,
+    type GifVaultOperationKind,
     type GifVaultOperationState,
     isGifVaultOperationCancelRequested,
     isGifVaultOperationCurrent,
     markGifVaultOperationFinalizing,
     reconcileGifVaultOperationAccount,
+    resumeGifVaultOperationCancellation,
     startGifVaultOperation,
     subscribeGifVaultOperation,
     updateGifVaultOperation,
 } from "../services/operationManager";
 import {
+    compressGifFavorites,
     getGifRestoreDestinationError,
+    preflightGifFavoriteCompression,
     readGifFolderManifest,
     restoreGifFolder,
 } from "../services/restore";
@@ -53,9 +67,16 @@ import {
     askAboutExpiredGifUploads,
     askAboutIndeterminateGifUpload,
     askAboutUnresolvedGifUpload,
+    askForGifDownloadConfiguration,
+    askForGifFavoriteCompression,
     askForGifRestoreChannel,
     closeGifVaultRestoreDialogs,
+    type GifDownloadConfiguration,
 } from "./GifRestoreDialogs";
+
+function formatBytes(bytes: number) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
 
 export const GifVaultBackupSettings = ErrorBoundary.wrap(
     () => {
@@ -63,11 +84,35 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
         const restoreInputRef = useRef<HTMLInputElement>(null);
         const restoreInputOperationRef = useRef<GifVaultOperationState | undefined>(undefined);
         const [busy, setBusy] = useState(false);
+        const [operationKind, setOperationKind] = useState<GifVaultOperationKind>();
+        const [compressDownloadedMedia, setCompressDownloadedMedia] = useState(false);
+        const [compressExistingBackups, setCompressExistingBackups] = useState(false);
+        const [removeUnavailableFavorites, setRemoveUnavailableFavorites] = useState(false);
+        const [downloadTargetMb, setDownloadTargetMb] = useState(5);
+        const [allowDownloadFpsReduction, setAllowDownloadFpsReduction] = useState(false);
         const [exportProgress, setExportProgress] = useState<GifFolderExportProgress>();
         const [restoreProgress, setRestoreProgress] = useState<GifFolderRestoreProgress>();
-        const accountId = useStateFromStores([UserStore], () =>
-            UserStore.getCurrentUser()?.id,
-        );
+        const [compressionProgress, setCompressionProgress] =
+            useState<GifFavoriteCompressionProgress>();
+        const [ffmpegStatus, setFfmpegStatus] = useState<GifVaultFfmpegStatus>();
+        const [ffmpegSetupProgress, setFfmpegSetupProgress] =
+            useState<GifVaultFfmpegSetupProgress>();
+        const accountId = useStateFromStores([UserStore], () => UserStore.getCurrentUser()?.id);
+
+        useEffect(() => {
+            if (!Native) return;
+            let active = true;
+            void Native.getFfmpegStatus()
+                .then(status => {
+                    if (active) setFfmpegStatus(status);
+                })
+                .catch(error =>
+                    logger.error("Failed to check the GIF Vault FFmpeg installation", error),
+                );
+            return () => {
+                active = false;
+            };
+        }, []);
 
         useEffect(() => {
             if (!reconcileGifVaultOperationAccount()) {
@@ -79,47 +124,55 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             }
         }, [accountId]);
 
+        useEffect(() => {
+            const unsubscribe = subscribeGifVaultOperation(operation => {
+                if (!operation) {
+                    setBusy(false);
+                    setOperationKind(undefined);
+                    restoreInputOperationRef.current = undefined;
+                    const snapshot = getGifVaultOperationProgressSnapshot();
+                    setExportProgress(snapshot?.exportProgress);
+                    setRestoreProgress(snapshot?.restoreProgress);
+                    setCompressionProgress(snapshot?.compressionProgress);
+                    setFfmpegSetupProgress(snapshot?.ffmpegSetupProgress);
+                    return;
+                }
+                setBusy(true);
+                setOperationKind(operation.kind);
+                setExportProgress(operation.exportProgress);
+                setRestoreProgress(operation.restoreProgress);
+                setCompressionProgress(operation.compressionProgress);
+                setFfmpegSetupProgress(operation.ffmpegSetupProgress);
+            });
+            return () => {
+                unsubscribe();
+            };
+        }, []);
+
         useEffect(
-            () => {
-                const unsubscribe = subscribeGifVaultOperation(operation => {
-                    if (!operation) {
-                        setBusy(false);
-                        restoreInputOperationRef.current = undefined;
-                        return;
-                    }
-                    setBusy(true);
-                    if (operation.exportProgress) setExportProgress(operation.exportProgress);
-                    if (operation.restoreProgress) setRestoreProgress(operation.restoreProgress);
-                });
-                return () => {
-                    unsubscribe();
-                };
+            () => () => {
+                const pending = restoreInputOperationRef.current;
+                restoreInputOperationRef.current = undefined;
+                if (pending) {
+                    cancelGifVaultOperation(pending.id);
+                    finishGifVaultOperation(pending.id);
+                }
             },
             [],
         );
-
-        useEffect(() => () => {
-            const pending = restoreInputOperationRef.current;
-            restoreInputOperationRef.current = undefined;
-            if (pending) {
-                cancelGifVaultOperation(pending.id);
-                finishGifVaultOperation(pending.id);
-            }
-        }, []);
 
         async function exportBackup() {
             setExportProgress(undefined);
             const operation = startGifVaultOperation("export");
             if (!operation) {
-                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                showToast({
+                    text: "Another GIF Vault operation is already in progress.",
+                    variant: "critical",
+                });
                 return;
             }
             try {
                 await exportGifVaultBackup(operation.accountId);
-                if (!isGifVaultOperationCancelRequested(operation.id))
-                    updateGifVaultOperation(operation.id, {
-                        exportProgress: { completed: 1, total: 1, phase: "complete" },
-                    });
                 showToast({ text: "GIF Vault backup exported.", variant: "success" });
             } catch (error) {
                 logger.error("Failed to export GIF Vault backup", error);
@@ -148,24 +201,38 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             try {
                 const manifest = await readGifFolderManifest(directory);
                 if (!isGifVaultOperationCurrent(operation.id))
-                    throw new DOMException("The Discord account or operation changed.", "AbortError");
+                    throw new DOMException(
+                        "The Discord account or operation changed.",
+                        "AbortError",
+                    );
                 let uploadExpired = false;
                 let channelId: string | undefined;
 
                 if (isGifFolderManifest(manifest?.manifest)) {
                     uploadExpired = await askAboutExpiredGifUploads(operation.accountId);
                     if (!isGifVaultOperationCurrent(operation.id))
-                        throw new DOMException("The Discord account or operation changed.", "AbortError");
+                        throw new DOMException(
+                            "The Discord account or operation changed.",
+                            "AbortError",
+                        );
                     if (uploadExpired) {
                         const savedChannelId =
-                            (await getAccountScopedData<string>(
-                                RESTORE_CHANNEL_KEY,
-                                RESTORE_CHANNEL_KEY,
-                                operation.accountId,
-                            )).value ?? "";
-                        channelId = await askForGifRestoreChannel(savedChannelId, operation.accountId);
+                            (
+                                await getAccountScopedData<string>(
+                                    RESTORE_CHANNEL_KEY,
+                                    RESTORE_CHANNEL_KEY,
+                                    operation.accountId,
+                                )
+                            ).value ?? "";
+                        channelId = await askForGifRestoreChannel(
+                            savedChannelId,
+                            operation.accountId,
+                        );
                         if (!isGifVaultOperationCurrent(operation.id))
-                            throw new DOMException("The Discord account or operation changed.", "AbortError");
+                            throw new DOMException(
+                                "The Discord account or operation changed.",
+                                "AbortError",
+                            );
                         if (!channelId) {
                             showToast({
                                 text: "A Discord upload channel is required. Use /uploadgifshere in a channel or enter a valid channel ID.",
@@ -179,14 +246,19 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     }
                 } else {
                     const savedChannelId =
-                        (await getAccountScopedData<string>(
-                            RESTORE_CHANNEL_KEY,
-                            RESTORE_CHANNEL_KEY,
-                            operation.accountId,
-                        )).value ?? "";
+                        (
+                            await getAccountScopedData<string>(
+                                RESTORE_CHANNEL_KEY,
+                                RESTORE_CHANNEL_KEY,
+                                operation.accountId,
+                            )
+                        ).value ?? "";
                     channelId = await askForGifRestoreChannel(savedChannelId, operation.accountId);
                     if (!isGifVaultOperationCurrent(operation.id))
-                        throw new DOMException("The Discord account or operation changed.", "AbortError");
+                        throw new DOMException(
+                            "The Discord account or operation changed.",
+                            "AbortError",
+                        );
                     if (!channelId) {
                         showToast({
                             text: "A Discord upload channel is required. Use /uploadgifshere in a channel or enter a valid channel ID.",
@@ -219,10 +291,17 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 let channelPreferenceSaveFailed = false;
                 if (!result.interrupted && channelId && result.uploaded > 0) {
                     try {
-                        await setAccountScopedData(RESTORE_CHANNEL_KEY, channelId, operation.accountId);
+                        await setAccountScopedData(
+                            RESTORE_CHANNEL_KEY,
+                            channelId,
+                            operation.accountId,
+                        );
                     } catch (error) {
                         channelPreferenceSaveFailed = true;
-                        logger.error("Restore succeeded but the upload channel preference could not be saved", error);
+                        logger.error(
+                            "Restore succeeded but the upload channel preference could not be saved",
+                            error,
+                        );
                     }
                 }
                 const dispositionSummary =
@@ -243,20 +322,24 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     result.limitFailureCounts.serverFileSize > 0
                         ? `${result.limitFailureCounts.serverFileSize} rejected by Discord for file size`
                         : undefined,
-                ].filter(Boolean).join("; ");
+                ]
+                    .filter(Boolean)
+                    .join("; ");
                 const limitFailureSuffix = limitFailureSummary
                     ? ` Size-related failures: ${limitFailureSummary}.`
                     : "";
                 showToast({
-                    text: `${result.cancelled
-                        ? `Restore cancelled: ${result.uploaded} confirmed upload${result.uploaded === 1 ? "" : "s"} remain checkpointed; ${result.skipped} skipped, ${result.missingMedia} missing, ${result.errors} failed, ${result.unknown} unknown, ${result.unprocessed} unprocessed.`
-                        : result.interrupted
-                            ? `Restore stopped before the full import completed: ${result.uploaded} confirmed upload${result.uploaded === 1 ? "" : "s"} remain checkpointed; ${result.skipped} skipped, ${result.missingMedia} missing, ${result.errors} failed, ${result.unknown} unknown, ${result.unprocessed} unprocessed. No partial subset was imported automatically. Any favorite updates are optimistic; remote persistence is not confirmed.`
-                            : result.checkpointCleanupFailed
-                            ? "Restore entries were imported, but the restore checkpoint could not be finalized; retries may reuse confirmed uploads."
-                            : channelPreferenceSaveFailed
-                                ? "Restore completed, but GIF Vault could not save the selected upload channel."
-                                : `GIF Vault restore (${result.originalTotal} entries): ${dispositionSummary}. Sources: ${sourceSummary}.${result.added || result.merged ? " Discord favorite saves are optimistic; remote persistence is not confirmed." : ""}`}${limitFailureSuffix}`,
+                    text: `${
+                        result.cancelled
+                            ? `Restore cancelled: ${result.uploaded} confirmed upload${result.uploaded === 1 ? "" : "s"} remain checkpointed; ${result.skipped} skipped, ${result.missingMedia} missing, ${result.errors} failed, ${result.unknown} unknown, ${result.unprocessed} unprocessed.`
+                            : result.interrupted
+                              ? `Restore stopped before the full import completed: ${result.uploaded} confirmed upload${result.uploaded === 1 ? "" : "s"} remain checkpointed; ${result.skipped} skipped, ${result.missingMedia} missing, ${result.errors} failed, ${result.unknown} unknown, ${result.unprocessed} unprocessed. No partial subset was imported automatically. Any favorite updates are optimistic; remote persistence is not confirmed.`
+                              : result.checkpointCleanupFailed
+                                ? "Restore entries were imported, but the restore checkpoint could not be finalized; retries may reuse confirmed uploads."
+                                : channelPreferenceSaveFailed
+                                  ? "Restore completed, but GIF Vault could not save the selected upload channel."
+                                  : `GIF Vault restore (${result.originalTotal} entries): ${dispositionSummary}. Sources: ${sourceSummary}.${result.added || result.merged ? " Discord favorite saves are optimistic; remote persistence is not confirmed." : ""}`
+                    }${limitFailureSuffix}`,
                     variant:
                         result.completedWithErrors ||
                         result.interrupted ||
@@ -280,16 +363,16 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 } else {
                     logger.error("Failed to restore GIFs from folder", error);
                     showToast({
-                        text: error instanceof Error
-                            ? `Failed to restore GIFs from the folder: ${error.message}`
-                            : "Failed to restore GIFs from the folder. Check the Vencord console for details.",
+                        text:
+                            error instanceof Error
+                                ? `Failed to restore GIFs from the folder: ${error.message}`
+                                : "Failed to restore GIFs from the folder. Check the Vencord console for details.",
                         variant: "critical",
                     });
                     setRestoreProgress(undefined);
                 }
             } finally {
-                if (Native && typeof directory === "string")
-                    Native.revokeFolder(directory);
+                if (Native && typeof directory === "string") Native.revokeFolder(directory);
                 finishGifVaultOperation(operation.id);
             }
         }
@@ -298,7 +381,10 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             setRestoreProgress(undefined);
             const operation = startGifVaultOperation("restore");
             if (!operation) {
-                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                showToast({
+                    text: "Another GIF Vault operation is already in progress.",
+                    variant: "critical",
+                });
                 return;
             }
             try {
@@ -337,12 +423,10 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             if (!files.length) {
                 const pending = restoreInputOperationRef.current;
                 restoreInputOperationRef.current = undefined;
-                if (pending)
-                    finishGifVaultOperation(pending.id);
+                if (pending) finishGifVaultOperation(pending.id);
                 return;
             }
-            const operation =
-                restoreInputOperationRef.current;
+            const operation = restoreInputOperationRef.current;
             restoreInputOperationRef.current = undefined;
             if (!operation) {
                 setRestoreProgress(undefined);
@@ -350,7 +434,10 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             }
             if (!isGifVaultOperationCurrent(operation.id)) {
                 finishGifVaultOperation(operation.id);
-                showToast({ text: "The Discord account or operation changed. Try again.", variant: "critical" });
+                showToast({
+                    text: "The Discord account or operation changed. Try again.",
+                    variant: "critical",
+                });
                 return;
             }
             try {
@@ -358,14 +445,67 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             } catch (error) {
                 logger.error("Failed to prepare selected GIF files", error);
                 showToast({
-                    text: error instanceof Error ? error.message : "The selected GIF files are invalid.",
+                    text:
+                        error instanceof Error
+                            ? error.message
+                            : "The selected GIF files are invalid.",
                     variant: "critical",
                 });
                 finishGifVaultOperation(operation.id);
             }
         }
 
+        async function confirmUnavailableFavoriteRemoval(
+            deadLinks: Array<{ key: string; title: string; source: string }>,
+            accountId: string,
+        ) {
+            for (const deadLink of deadLinks) {
+                const displayName = deadLink.title?.trim() &&
+                    deadLink.title !== deadLink.source
+                    ? deadLink.title
+                    : deadLink.source;
+                try {
+                    await confirmAction({
+                        title: `Remove unavailable favorite: ${displayName}?`,
+                        subtitle: `GIF Vault could not download this favorite.\nSource: ${deadLink.source}`,
+                        confirmText: "Remove from Discord and GIF Vault",
+                        cancelText: "Keep favorite",
+                        onConfirm: async () => {
+                            await removeUnavailableFavorite(deadLink.key, accountId);
+                        },
+                    });
+                } catch (error) {
+                    logger.error("Failed to remove an unavailable GIF favorite", error);
+                    showToast({
+                        text: `Could not remove ${displayName}.`,
+                        variant: "critical",
+                    });
+                }
+            }
+        }
+
         async function downloadAllGifs() {
+            const configuration = await askForGifDownloadConfiguration(
+                {
+                    compressDownloadedMedia,
+                    targetMb: downloadTargetMb,
+                    allowFpsReduction: allowDownloadFpsReduction,
+                    recompressExistingBackups: compressExistingBackups,
+                    removeUnavailableFavorites,
+                },
+                accountId,
+            );
+            if (!configuration) return;
+
+            setCompressDownloadedMedia(configuration.compressDownloadedMedia);
+            setDownloadTargetMb(configuration.targetMb);
+            setAllowDownloadFpsReduction(configuration.allowFpsReduction);
+            setCompressExistingBackups(configuration.recompressExistingBackups);
+            setRemoveUnavailableFavorites(configuration.removeUnavailableFavorites);
+            await runDownloadAllGifs(configuration);
+        }
+
+        async function runDownloadAllGifs(configuration: GifDownloadConfiguration) {
             const initialProgress: GifFolderExportProgress = {
                 completed: 0,
                 total: 0,
@@ -373,9 +513,13 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             };
             const operation = startGifVaultOperation("export");
             if (!operation) {
-                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                showToast({
+                    text: "Another GIF Vault operation is already in progress.",
+                    variant: "critical",
+                });
                 return;
             }
+
             const { controller } = operation;
             let latestExportProgress = initialProgress;
             updateGifVaultOperation(operation.id, { exportProgress: initialProgress });
@@ -383,7 +527,12 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             try {
                 if (Native) {
                     const folderPath = await Native.selectFolder("export");
-                    if (!folderPath) return;
+                    if (!folderPath) {
+                        updateGifVaultOperation(operation.id, {
+                            exportProgress: { ...initialProgress, phase: "cancelled" },
+                        });
+                        return;
+                    }
                     folderToken = folderPath;
                     const nativeResult = await exportFavoriteGifsToNativeFolder(
                         folderToken,
@@ -395,6 +544,14 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                             updateGifVaultOperation(operation.id, { exportProgress: progress });
                         },
                         operation.accountId,
+                        configuration.compressDownloadedMedia
+                            ? {
+                                  compressionTargetBytes: configuration.targetMb * 1024 * 1024,
+                                  allowFpsReduction: configuration.allowFpsReduction,
+                                  recompressExistingBackups:
+                                      configuration.recompressExistingBackups,
+                              }
+                            : {},
                     );
                     const completeProgress: GifFolderExportProgress = {
                         ...latestExportProgress,
@@ -406,15 +563,27 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     updateGifVaultOperation(operation.id, { exportProgress: completeProgress });
                     setExportProgress(completeProgress);
                     const cancelRequested = isGifVaultOperationCancelRequested(operation.id);
+                    if (configuration.removeUnavailableFavorites &&
+                        !cancelRequested &&
+                        nativeResult.deadLinks?.length)
+                        await confirmUnavailableFavoriteRemoval(
+                            nativeResult.deadLinks,
+                            operation.accountId,
+                        );
                     showToast({
                         text: nativeResult.cleanupWarning
                             ? `Favorite GIFs exported, but cleanup failed: ${nativeResult.cleanupWarning}`
                             : nativeResult.failedCount
-                                ? `Favorite GIF folder export completed partially: ${nativeResult.failedCount} unavailable GIF${nativeResult.failedCount === 1 ? "" : "s"}.${cancelRequested ? " Cancellation was requested during finalization." : ""}`
-                                : cancelRequested
-                                    ? "Favorite GIFs were committed; cancellation was requested during finalization."
-                                    : "Favorite GIFs exported to the selected folder.",
-                        variant: nativeResult.cleanupWarning || nativeResult.failedCount || cancelRequested ? "critical" : "success",
+                              ? `Favorite GIF folder export completed partially: ${nativeResult.failedCount} unavailable GIF${nativeResult.failedCount === 1 ? "" : "s"}.${cancelRequested ? " Cancellation was requested during finalization." : ""}`
+                              : cancelRequested
+                                ? "Favorite GIFs were committed; cancellation was requested during finalization."
+                                : "Favorite GIFs exported to the selected folder.",
+                        variant:
+                            nativeResult.cleanupWarning ||
+                            nativeResult.failedCount ||
+                            cancelRequested
+                                ? "critical"
+                                : "success",
                     });
                     return;
                 }
@@ -445,6 +614,14 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                         updateGifVaultOperation(operation.id, { exportProgress: progress });
                     },
                     operation.accountId,
+                    configuration.compressDownloadedMedia
+                        ? {
+                              compressionTargetBytes: configuration.targetMb * 1024 * 1024,
+                              allowFpsReduction: configuration.allowFpsReduction,
+                              recompressExistingBackups:
+                                  configuration.recompressExistingBackups,
+                          }
+                        : {},
                 );
                 const completeProgress: GifFolderExportProgress = {
                     ...latestExportProgress,
@@ -454,15 +631,25 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                 updateGifVaultOperation(operation.id, { exportProgress: completeProgress });
                 setExportProgress(completeProgress);
                 const cancelRequested = isGifVaultOperationCancelRequested(operation.id);
+                if (configuration.removeUnavailableFavorites &&
+                    !cancelRequested &&
+                    browserResult.deadLinks?.length)
+                    await confirmUnavailableFavoriteRemoval(
+                        browserResult.deadLinks,
+                        operation.accountId,
+                    );
                 showToast({
                     text: browserResult.cleanupWarning
                         ? `Favorite GIFs exported, but cleanup failed: ${browserResult.cleanupWarning}`
                         : browserResult.failedCount
-                        ? `Favorite GIF folder export completed partially: ${browserResult.failedCount} unavailable GIF${browserResult.failedCount === 1 ? "" : "s"}.${cancelRequested ? " Cancellation was requested during finalization." : ""}`
-                        : cancelRequested
+                          ? `Favorite GIF folder export completed partially: ${browserResult.failedCount} unavailable GIF${browserResult.failedCount === 1 ? "" : "s"}.${cancelRequested ? " Cancellation was requested during finalization." : ""}`
+                          : cancelRequested
                             ? "Favorite GIFs were committed; cancellation was requested during finalization."
                             : "Favorite GIFs exported to the selected folder.",
-                    variant: browserResult.cleanupWarning || browserResult.failedCount || cancelRequested ? "critical" : "success",
+                    variant:
+                        browserResult.cleanupWarning || browserResult.failedCount || cancelRequested
+                            ? "critical"
+                            : "success",
                 });
             } catch (error) {
                 if (error instanceof DOMException && error.name === "AbortError") {
@@ -473,9 +660,11 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     updateGifVaultOperation(operation.id, { exportProgress: cancelledProgress });
                     setExportProgress(cancelledProgress);
                     showToast({
-                        text: latestExportProgress.phase === "manifest" || latestExportProgress.phase === "finalizing"
-                            ? "Folder export cancelled during finalization; committed files or manifest state may be present."
-                            : "Folder export cancelled.",
+                        text:
+                            latestExportProgress.phase === "manifest" ||
+                            latestExportProgress.phase === "finalizing"
+                                ? "Folder export cancelled during finalization; committed files or manifest state may be present."
+                                : "Folder export cancelled.",
                         variant: "critical",
                     });
                 } else {
@@ -490,13 +679,167 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     updateGifVaultOperation(operation.id, { exportProgress: errorProgress });
                     setExportProgress(errorProgress);
                     showToast({
-                        text: `Failed to download favorite GIFs: ${message}`,
+                        text: `Failed to download or publish favorite GIFs: ${message}`,
                         variant: "critical",
                     });
                 }
             } finally {
-                if (Native && folderToken)
-                    Native.revokeFolder(folderToken);
+                if (Native && folderToken) Native.revokeFolder(folderToken);
+                finishGifVaultOperation(operation.id);
+            }
+        }
+
+        async function compressFavorites() {
+            setCompressionProgress(undefined);
+            const operation = startGifVaultOperation("compress");
+            if (!operation) {
+                showToast({
+                    text: "Another GIF Vault operation is already in progress.",
+                    variant: "critical",
+                });
+                return;
+            }
+
+            const { controller } = operation;
+            try {
+                const preflight = await preflightGifFavoriteCompression(
+                    controller.signal,
+                    progress => {
+                        setCompressionProgress(progress);
+                        updateGifVaultOperation(operation.id, { compressionProgress: progress });
+                    },
+                    operation.accountId,
+                );
+                if (!isGifVaultOperationCurrent(operation.id))
+                    throw new DOMException(
+                        "The Discord account or operation changed.",
+                        "AbortError",
+                    );
+                if (!preflight.candidates.length) {
+                    setCompressionProgress(undefined);
+                    showToast({
+                        text: `No potentially compressible favorites were found. ${preflight.unsupportedCount} unsupported or ambiguous favorites remain unchanged.`,
+                        variant: "success",
+                    });
+                    return;
+                }
+
+                const configuringProgress: GifFavoriteCompressionProgress = {
+                    completed: preflight.candidates.length,
+                    total: preflight.candidates.length,
+                    phase: "configuring",
+                    candidateCount: preflight.candidates.length,
+                    estimatedOriginalBytes: preflight.estimatedOriginalBytes,
+                    unknownOriginalSizes: preflight.unknownOriginalSizes,
+                };
+                setCompressionProgress(configuringProgress);
+                updateGifVaultOperation(operation.id, {
+                    compressionProgress: configuringProgress,
+                });
+                const savedChannelId =
+                    (
+                        await getAccountScopedData<string>(
+                            RESTORE_CHANNEL_KEY,
+                            RESTORE_CHANNEL_KEY,
+                            operation.accountId,
+                        )
+                    ).value ?? "";
+                const configuration = await askForGifFavoriteCompression(
+                    preflight,
+                    5,
+                    savedChannelId,
+                    operation.accountId,
+                );
+                if (!configuration) {
+                    const cancelledProgress: GifFavoriteCompressionProgress = {
+                        ...configuringProgress,
+                        phase: "cancelled",
+                    };
+                    setCompressionProgress(cancelledProgress);
+                    updateGifVaultOperation(operation.id, {
+                        compressionProgress: cancelledProgress,
+                    });
+                    return;
+                }
+                if (!isGifVaultOperationCurrent(operation.id))
+                    throw new DOMException(
+                        "The Discord account or operation changed.",
+                        "AbortError",
+                    );
+                const destinationError = getGifRestoreDestinationError(configuration.channelId);
+                if (destinationError) throw new Error(destinationError);
+
+                const preflightSkippedCount =
+                    preflight.unsupportedCount + configuration.skippedByEstimateCount;
+                const result = await compressGifFavorites(
+                    configuration.candidates,
+                    configuration.targetBytes,
+                    configuration.channelId,
+                    controller.signal,
+                    progress => {
+                        if (progress.phase === "replacing")
+                            markGifVaultOperationFinalizing(operation.id);
+                        else if (operation.finalizing)
+                            resumeGifVaultOperationCancellation(operation.id);
+                        const displayProgress = {
+                            ...progress,
+                            skipped: (progress.skipped ?? 0) + preflightSkippedCount,
+                        };
+                        setCompressionProgress(displayProgress);
+                        updateGifVaultOperation(operation.id, {
+                            compressionProgress: displayProgress,
+                        });
+                    },
+                    operation.accountId,
+                    configuration.allowFpsReduction,
+                );
+                let channelPreferenceSaveFailed = false;
+                if (result.compressed > 0) {
+                    try {
+                        await setAccountScopedData(
+                            RESTORE_CHANNEL_KEY,
+                            configuration.channelId,
+                            operation.accountId,
+                        );
+                    } catch (error) {
+                        channelPreferenceSaveFailed = true;
+                        logger.error(
+                            "Favorite compression succeeded but the upload channel preference could not be saved",
+                            error,
+                        );
+                    }
+                }
+                const skipped = result.skipped + preflightSkippedCount;
+                showToast({
+                    text:
+                        `${result.cancelled ? "Compression cancelled" : "Favorite compression complete"}: ` +
+                        `${result.compressed} compressed, ${result.unchanged} unchanged, ${skipped} skipped, ` +
+                        `${result.failed} failed; ${formatBytes(result.bytesSaved)} saved.` +
+                        `${channelPreferenceSaveFailed ? " The upload channel preference could not be saved." : ""}`,
+                    variant:
+                        result.cancelled || result.failed > 0 || channelPreferenceSaveFailed
+                            ? "critical"
+                            : "success",
+                });
+            } catch (error) {
+                if (error instanceof DOMException && error.name === "AbortError") {
+                    setCompressionProgress(progress =>
+                        progress ? { ...progress, phase: "cancelled" } : progress,
+                    );
+                } else {
+                    logger.error("Failed to compress GIF Vault favorites", error);
+                    showToast({
+                        text:
+                            error instanceof Error
+                                ? `Failed to compress favorites: ${error.message}`
+                                : "Failed to compress favorites. Check the Vencord console for details.",
+                        variant: "critical",
+                    });
+                    setCompressionProgress(progress =>
+                        progress ? { ...progress, phase: "error" } : progress,
+                    );
+                }
+            } finally {
                 finishGifVaultOperation(operation.id);
             }
         }
@@ -509,7 +852,10 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
             setExportProgress(undefined);
             const operation = startGifVaultOperation("import");
             if (!operation) {
-                showToast({ text: "Another GIF Vault operation is already in progress.", variant: "critical" });
+                showToast({
+                    text: "Another GIF Vault operation is already in progress.",
+                    variant: "critical",
+                });
                 return;
             }
             try {
@@ -525,14 +871,148 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                         variant: "critical",
                     });
                 else
-                showToast({
-                    text: `GIF Vault backup imported. Added ${result.added}, repaired ${result.merged}, found ${result.existing} existing.`,
-                    variant: "success",
-                });
+                    showToast({
+                        text: `GIF Vault backup imported. Added ${result.added}, repaired ${result.merged}, found ${result.existing} existing.`,
+                        variant: "success",
+                    });
             } catch (error) {
                 logger.error("Failed to import GIF Vault backup", error);
                 showToast({
                     text: "Failed to import the GIF Vault backup. Check the Vencord console for details.",
+                    variant: "critical",
+                });
+            } finally {
+                finishGifVaultOperation(operation.id);
+            }
+        }
+
+        async function refreshFfmpegStatus() {
+            if (!Native) return;
+            try {
+                setFfmpegStatus(await Native.getFfmpegStatus());
+            } catch (error) {
+                logger.error("Failed to check the GIF Vault FFmpeg installation", error);
+                showToast({
+                    text: "Could not check the GIF Vault FFmpeg installation.",
+                    variant: "critical",
+                });
+            }
+        }
+
+        async function setupFfmpeg() {
+            const native = Native;
+            if (!native) return;
+            const operation = startGifVaultOperation("ffmpegSetup");
+            if (!operation) {
+                showToast({
+                    text: "Another GIF Vault operation is already in progress.",
+                    variant: "critical",
+                });
+                return;
+            }
+            const initialProgress: GifVaultFfmpegSetupProgress = {
+                phase: "confirming",
+                totalBytes: 0,
+            };
+            let latestProgress = initialProgress;
+            updateGifVaultOperation(operation.id, { ffmpegSetupProgress: initialProgress });
+            const cancelSetup = () => {
+                void native.cancelFfmpegSetup().catch(error =>
+                    logger.error("Failed to cancel GIF Vault FFmpeg setup", error),
+                );
+            };
+            let polling = false;
+            const pollId = window.setInterval(() => {
+                if (polling) return;
+                polling = true;
+                void native.getFfmpegSetupProgress()
+                    .then(progress => {
+                        if (
+                            progress &&
+                            isGifVaultOperationCurrent(operation.id) &&
+                            !isGifVaultOperationCancelRequested(operation.id)
+                        ) {
+                            latestProgress = progress;
+                            if (progress.phase === "installing")
+                                markGifVaultOperationFinalizing(operation.id);
+                            updateGifVaultOperation(operation.id, {
+                                ffmpegSetupProgress: progress,
+                            });
+                        }
+                    })
+                    .catch(error => {
+                        logger.error("Failed to read GIF Vault FFmpeg setup progress", error);
+                    })
+                    .finally(() => {
+                        polling = false;
+                    });
+            }, 500);
+            operation.controller.signal.addEventListener("abort", cancelSetup, { once: true });
+            try {
+                const result = await native.installFfmpeg();
+                const completed: GifVaultFfmpegSetupProgress = {
+                    phase: result.cancelled ? "cancelled" : "complete",
+                    totalBytes: latestProgress.totalBytes,
+                };
+                updateGifVaultOperation(operation.id, { ffmpegSetupProgress: completed });
+                await refreshFfmpegStatus();
+                showToast({
+                    text: result.cancelled
+                        ? "GIF Vault FFmpeg setup was cancelled."
+                        : result.cleanupWarning
+                          ? result.cleanupWarning
+                          : "GIF Vault FFmpeg was installed and verified.",
+                    variant: result.cancelled || result.cleanupWarning ? "critical" : "success",
+                });
+            } catch (error) {
+                const failed: GifVaultFfmpegSetupProgress = {
+                    phase: operation.controller.signal.aborted ? "cancelled" : "error",
+                    totalBytes: latestProgress.totalBytes,
+                    message: error instanceof Error ? error.message : "FFmpeg setup failed.",
+                };
+                updateGifVaultOperation(operation.id, { ffmpegSetupProgress: failed });
+                if (!operation.controller.signal.aborted) {
+                    logger.error("Failed to install GIF Vault FFmpeg", error);
+                    showToast({
+                        text: `Failed to install GIF Vault FFmpeg: ${failed.message}`,
+                        variant: "critical",
+                    });
+                }
+            } finally {
+                window.clearInterval(pollId);
+                operation.controller.signal.removeEventListener("abort", cancelSetup);
+                finishGifVaultOperation(operation.id);
+            }
+        }
+
+        async function removeFfmpeg() {
+            const native = Native;
+            if (!native) return;
+            const operation = startGifVaultOperation("ffmpegSetup");
+            if (!operation) {
+                showToast({
+                    text: "Another GIF Vault operation is already in progress.",
+                    variant: "critical",
+                });
+                return;
+            }
+            const progress: GifVaultFfmpegSetupProgress = {
+                phase: "removing",
+                totalBytes: 0,
+            };
+            updateGifVaultOperation(operation.id, { ffmpegSetupProgress: progress });
+            try {
+                await native.removeFfmpeg();
+                setFfmpegSetupProgress({ phase: "complete", totalBytes: 0 });
+                await refreshFfmpegStatus();
+                showToast({ text: "GIF Vault FFmpeg was removed.", variant: "success" });
+            } catch (error) {
+                logger.error("Failed to remove GIF Vault FFmpeg", error);
+                showToast({
+                    text:
+                        error instanceof Error
+                            ? `Failed to remove GIF Vault FFmpeg: ${error.message}`
+                            : "Failed to remove GIF Vault FFmpeg.",
                     variant: "critical",
                 });
             } finally {
@@ -547,12 +1027,102 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                     this Discord account. Download all GIFs saves the media and a reimport-ready
                     organization manifest in a selected folder.
                 </Paragraph>
+                {Native && (
+                    <div className="vc-gif-vault-compressionSettings">
+                        <Paragraph>
+                            Optional native GIF compression uses a pinned BtbN FFmpeg 8.1.4 LGPL
+                            build on Windows x64. Setup requires confirmation, verifies the
+                            downloaded archive before extraction, and stores the tools under
+                            Vencord's data directory. FFmpeg processes local media only.
+                        </Paragraph>
+                        <p>
+                            FFmpeg status:{" "}
+                            {!ffmpegStatus
+                                ? "Checking…"
+                                : ffmpegStatus.state === "installed"
+                                  ? `Installed (${ffmpegStatus.version})`
+                                  : ffmpegStatus.state === "unsupported"
+                                    ? "Unsupported on this platform"
+                                    : ffmpegStatus.state === "invalid"
+                                      ? "Installation failed integrity checks"
+                                      : "Not installed"}
+                        </p>
+                        {ffmpegStatus?.message && <p>{ffmpegStatus.message}</p>}
+                        {ffmpegStatus?.state === "installed" ? (
+                            <Button variant="secondary" onClick={removeFfmpeg} disabled={busy}>
+                                Remove FFmpeg backend
+                            </Button>
+                        ) : (
+                            <Button
+                                variant="secondary"
+                                onClick={setupFfmpeg}
+                                disabled={busy || ffmpegStatus?.state === "unsupported"}
+                            >
+                                {ffmpegStatus?.state === "invalid"
+                                    ? "Repair FFmpeg installation"
+                                    : "Set up FFmpeg"}
+                            </Button>
+                        )}
+                        {ffmpegSetupProgress && (
+                            <div className="vc-gif-vault-exportProgress">
+                                <progress
+                                    max={ffmpegSetupProgress.totalBytes || 1}
+                                    value={
+                                        ffmpegSetupProgress.receivedBytes === undefined
+                                            ? undefined
+                                            : ffmpegSetupProgress.receivedBytes
+                                    }
+                                    aria-label="FFmpeg installation progress"
+                                />
+                                <span>
+                                    {ffmpegSetupProgress.phase === "confirming"
+                                        ? "Waiting for setup confirmation…"
+                                        : ffmpegSetupProgress.phase === "downloading"
+                                          ? `Downloading FFmpeg: ${formatBytes(ffmpegSetupProgress.receivedBytes ?? 0)} of ${formatBytes(ffmpegSetupProgress.totalBytes)}…`
+                                          : ffmpegSetupProgress.phase === "verifying"
+                                            ? "Verifying the pinned FFmpeg archive…"
+                                            : ffmpegSetupProgress.phase === "extracting"
+                                              ? "Safely extracting required FFmpeg files…"
+                                              : ffmpegSetupProgress.phase === "checking"
+                                                ? "Checking FFmpeg version and GIF capabilities…"
+                                                : ffmpegSetupProgress.phase === "installing"
+                                                  ? "Installing verified FFmpeg files…"
+                                                  : ffmpegSetupProgress.phase === "removing"
+                                                    ? "Removing the FFmpeg backend…"
+                                                    : ffmpegSetupProgress.phase === "complete"
+                                                      ? "FFmpeg setup complete."
+                                                      : ffmpegSetupProgress.phase === "cancelled"
+                                                        ? "FFmpeg setup cancelled."
+                                                        : ffmpegSetupProgress.message ??
+                                                          "FFmpeg setup failed."}
+                                </span>
+                                {ffmpegSetupProgress.phase !== "complete" &&
+                                    ffmpegSetupProgress.phase !== "cancelled" &&
+                                    ffmpegSetupProgress.phase !== "error" &&
+                                    ffmpegSetupProgress.phase !== "removing" &&
+                                    ffmpegSetupProgress.phase !== "installing" &&
+                                    ffmpegSetupProgress.phase !== "confirming" && (
+                                        <Button
+                                            variant="secondary"
+                                            aria-label="Cancel FFmpeg setup"
+                                            onClick={() => cancelGifVaultOperation()}
+                                        >
+                                            Cancel setup
+                                        </Button>
+                                    )}
+                            </div>
+                        )}
+                    </div>
+                )}
                 <div className="vc-gif-vault-backupActions">
                     <Button variant="secondary" onClick={exportBackup} disabled={busy}>
                         Export GIF Vault
                     </Button>
                     <Button variant="secondary" onClick={downloadAllGifs} disabled={busy}>
                         Download all GIFs
+                    </Button>
+                    <Button variant="secondary" onClick={compressFavorites} disabled={busy}>
+                        Compress Favorites
                     </Button>
                     <Button variant="secondary" onClick={restoreGifs} disabled={busy}>
                         Restore GIFs from Folder
@@ -580,6 +1150,27 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                         onChange={event => void restoreFromSelectedFiles(event.currentTarget)}
                     />
                 </div>
+                {busy &&
+                    !exportProgress &&
+                    !restoreProgress &&
+                    !compressionProgress &&
+                    !ffmpegSetupProgress &&
+                    operationKind && (
+                        <div className="vc-gif-vault-exportProgress">
+                            <progress aria-label="GIF Vault operation progress" />
+                            <span>
+                                {operationKind === "export"
+                                    ? "Exporting GIF Vault backup…"
+                                    : operationKind === "import"
+                                      ? "Importing GIF Vault backup…"
+                                      : operationKind === "restore"
+                                        ? "Preparing GIF Vault restore…"
+                                        : operationKind === "compress"
+                                          ? "Preparing favorite compression…"
+                                          : "Preparing the FFmpeg backend…"}
+                            </span>
+                        </div>
+                    )}
                 {exportProgress && (
                     <div className="vc-gif-vault-exportProgress">
                         <progress
@@ -594,22 +1185,26 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                                   ? "Writing organization data…"
                                   : exportProgress.phase === "finalizing"
                                     ? "Finalizing export; cancellation is no longer guaranteed."
-                                  : exportProgress.phase === "complete"
-                                    ? exportProgress.failed
-                                        ? `Processed ${exportProgress.completed} of ${exportProgress.total} GIFs; ${exportProgress.failed} unavailable.`
-                                        : `Processed ${exportProgress.total} GIF${exportProgress.total === 1 ? "" : "s"} for export.`
-                                    : exportProgress.phase === "cancelled"
-                                      ? `Cancelled after ${exportProgress.completed} of ${exportProgress.total} GIFs.`
-                                      : exportProgress.phase === "error"
-                                        ? "Folder export failed."
-                                        : `Downloading ${exportProgress.completed} of ${exportProgress.total} GIFs…`}
+                                    : exportProgress.phase === "complete"
+                                      ? exportProgress.failed
+                                          ? `Processed ${exportProgress.completed} of ${exportProgress.total} GIFs; ${exportProgress.failed} unavailable.`
+                                          : `Processed ${exportProgress.total} GIF${exportProgress.total === 1 ? "" : "s"} for export.`
+                                      : exportProgress.phase === "cancelled"
+                                        ? `Cancelled after ${exportProgress.completed} of ${exportProgress.total} GIFs.`
+                                        : exportProgress.phase === "error"
+                                          ? "Folder export failed."
+                                          : `Downloading ${exportProgress.completed} of ${exportProgress.total} GIFs…`}
                         </span>
+                        {exportProgress.bytesSaved !== undefined && (
+                            <span>
+                                Compression: {exportProgress.compressed ?? 0} compressed,{" "}
+                                {exportProgress.unchanged ?? 0} unchanged,{" "}
+                                {formatBytes(exportProgress.bytesSaved)} saved.
+                            </span>
+                        )}
                         {(exportProgress.phase === "preparing" ||
                             exportProgress.phase === "downloading") && (
-                            <Button
-                                variant="secondary"
-                                onClick={() => cancelGifVaultOperation()}
-                            >
+                            <Button variant="secondary" onClick={() => cancelGifVaultOperation()}>
                                 Cancel
                             </Button>
                         )}
@@ -631,25 +1226,79 @@ export const GifVaultBackupSettings = ErrorBoundary.wrap(
                                     ? `Uploading ${restoreProgress.completed} of ${restoreProgress.total} GIFs…`
                                     : restoreProgress.phase === "importing"
                                       ? "Saving favorites and folders…"
-                                        : restoreProgress.phase === "finalizing"
-                                          ? "Finalizing restore; cancellation is no longer guaranteed."
-                                      : restoreProgress.phase === "cancelled"
-                                        ? "Restore cancelled."
+                                      : restoreProgress.phase === "finalizing"
+                                        ? "Finalizing restore; cancellation is no longer guaranteed."
+                                        : restoreProgress.phase === "cancelled"
+                                          ? "Restore cancelled."
                                           : restoreProgress.phase === "error"
                                             ? "Restore stopped before completion."
-                                        : `Restored ${restoreProgress.completed} of ${restoreProgress.total} GIFs.`}
+                                            : `Restored ${restoreProgress.completed} of ${restoreProgress.total} GIFs.`}
                         </span>
                         {(restoreProgress.phase === "preparing" ||
                             restoreProgress.phase === "checking" ||
                             restoreProgress.phase === "uploading" ||
                             restoreProgress.phase === "importing") && (
-                            <Button
-                                variant="secondary"
-                                onClick={() => cancelGifVaultOperation()}
-                            >
+                            <Button variant="secondary" onClick={() => cancelGifVaultOperation()}>
                                 Cancel
                             </Button>
                         )}
+                    </div>
+                )}
+                {compressionProgress && (
+                    <div className="vc-gif-vault-exportProgress">
+                        <progress
+                            max={compressionProgress.total || 1}
+                            value={compressionProgress.completed}
+                            aria-label="Favorite compression progress"
+                        />
+                        <span>
+                            {compressionProgress.phase === "preflight"
+                                ? compressionProgress.preflightStage === "checking"
+                                    ? `Checking media size estimates ${compressionProgress.completed} of ${compressionProgress.total}…`
+                                    : `Scanning favorite metadata ${compressionProgress.completed} of ${compressionProgress.total}…`
+                                : compressionProgress.phase === "configuring"
+                                  ? `Preflight found ${compressionProgress.candidateCount ?? 0} possible candidates.`
+                                  : compressionProgress.phase === "preparing"
+                                    ? `Preparing favorite ${compressionProgress.completed + 1} of ${compressionProgress.total}${compressionProgress.currentTitle ? `: ${compressionProgress.currentTitle}` : ""}…`
+                                    : compressionProgress.phase === "downloading"
+                                      ? `Downloading favorite ${compressionProgress.completed + 1} of ${compressionProgress.total}${compressionProgress.currentTitle ? `: ${compressionProgress.currentTitle}` : ""}…`
+                                      : compressionProgress.phase === "compressing"
+                                        ? `Compressing favorite ${compressionProgress.completed + 1} of ${compressionProgress.total}${compressionProgress.currentTitle ? `: ${compressionProgress.currentTitle}` : ""}…`
+                                        : compressionProgress.phase === "uploading"
+                                          ? `Uploading compressed favorite ${compressionProgress.completed + 1} of ${compressionProgress.total}…`
+                                          : compressionProgress.phase === "replacing"
+                                            ? `Replacing verified favorite ${compressionProgress.completed + 1} of ${compressionProgress.total}${compressionProgress.currentTitle ? `: ${compressionProgress.currentTitle}` : ""}; cancellation will take effect after this update.`
+                                            : compressionProgress.phase === "complete"
+                                              ? `Finished: ${compressionProgress.compressed ?? 0} compressed, ${compressionProgress.unchanged ?? 0} unchanged, ${compressionProgress.skipped ?? 0} skipped, ${compressionProgress.failed ?? 0} failed.`
+                                              : compressionProgress.phase === "cancelled"
+                                                ? "Favorite compression cancelled. Completed replacements remain."
+                                                : "Favorite compression stopped with an error."}
+                        </span>
+                        {compressionProgress.bytesSaved !== undefined && (
+                            <span>
+                                {compressionProgress.compressed ?? 0} compressed,{" "}
+                                {compressionProgress.unchanged ?? 0} unchanged,{" "}
+                                {compressionProgress.skipped ?? 0} skipped,{" "}
+                                {compressionProgress.failed ?? 0} failed;{" "}
+                                {formatBytes(compressionProgress.bytesSaved)} saved.
+                            </span>
+                        )}
+                        {compressionProgress.phase !== "complete" &&
+                            compressionProgress.phase !== "cancelled" &&
+                            compressionProgress.phase !== "error" && (
+                                <Button
+                                    variant="secondary"
+                                    aria-label="Cancel favorite compression"
+                                    onClick={() => {
+                                        cancelGifVaultOperation();
+                                        closeGifVaultRestoreDialogs();
+                                    }}
+                                >
+                                    {compressionProgress.phase === "replacing"
+                                        ? "Cancel after update"
+                                        : "Cancel"}
+                                </Button>
+                            )}
                     </div>
                 )}
             </div>

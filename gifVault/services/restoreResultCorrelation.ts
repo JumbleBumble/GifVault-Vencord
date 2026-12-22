@@ -5,6 +5,7 @@
  */
 
 import { normalizeGifFavoriteKey } from "../data/gifData";
+import type { GifFolderRestoreUploadCheckpoint } from "../data/types";
 
 type ImportOutcome = "added" | "existing" | "repaired";
 
@@ -48,8 +49,8 @@ export function correlateRestoreImportResults(
 
     for (const [nativeKey, group] of entriesByNativeKey) {
         const primary =
-            group.find(entry => entry.outcome === "added") ??
-            group.find(entry => entry.outcome === "repaired") ??
+            group.find((entry) => entry.outcome === "added") ??
+            group.find((entry) => entry.outcome === "repaired") ??
             group[0];
         for (const entry of group)
             correlated.set(entry.sourceKey, {
@@ -59,4 +60,17 @@ export function correlateRestoreImportResults(
     }
 
     return correlated;
+}
+
+export function hasRestoreCheckpointForSource(
+    uploads: readonly GifFolderRestoreUploadCheckpoint[],
+    sourceIdentity: string,
+) {
+    const normalized = normalizeGifFavoriteKey(sourceIdentity) ?? sourceIdentity;
+    return uploads.some(
+        (upload) =>
+            typeof upload.sourceIdentity === "string" &&
+            (normalizeGifFavoriteKey(upload.sourceIdentity) ?? upload.sourceIdentity) ===
+                normalized,
+    );
 }

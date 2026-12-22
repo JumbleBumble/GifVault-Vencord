@@ -65,6 +65,13 @@ export interface GifFolderManifestFile {
     folderIds?: string[];
     size?: number;
     sha256?: string;
+    mediaFormat?: string;
+    width?: number;
+    height?: number;
+    compressionTargetBytes?: number;
+    compressionProfile?: string;
+    compressionApplied?: boolean;
+    compressionOriginalSize?: number;
 }
 
 export interface GifFolderManifest {
@@ -81,10 +88,68 @@ export interface GifJsonBackup {
     library: unknown;
 }
 
+export interface GifVaultFfmpegSetupProgress {
+    phase:
+        | "confirming"
+        | "downloading"
+        | "verifying"
+        | "extracting"
+        | "checking"
+        | "installing"
+        | "removing"
+        | "complete"
+        | "cancelled"
+        | "error";
+    receivedBytes?: number;
+    totalBytes: number;
+    message?: string;
+}
+
+export interface GifVaultFfmpegStatus {
+    supported: boolean;
+    state: "unsupported" | "missing" | "installed" | "invalid";
+    version?: string;
+    message?: string;
+}
+
 export interface GifFolderRestoreProgress {
     completed: number;
     total: number;
-    phase: "preparing" | "checking" | "uploading" | "importing" | "finalizing" | "complete" | "cancelled" | "error";
+    phase:
+        | "preparing"
+        | "checking"
+        | "uploading"
+        | "importing"
+        | "finalizing"
+        | "complete"
+        | "cancelled"
+        | "error";
+}
+
+export interface GifFavoriteCompressionProgress {
+    completed: number;
+    total: number;
+    phase:
+        | "preflight"
+        | "configuring"
+        | "preparing"
+        | "downloading"
+        | "compressing"
+        | "uploading"
+        | "replacing"
+        | "complete"
+        | "cancelled"
+        | "error";
+    preflightStage?: "resolving" | "checking";
+    candidateCount?: number;
+    estimatedOriginalBytes?: number;
+    unknownOriginalSizes?: number;
+    compressed?: number;
+    unchanged?: number;
+    skipped?: number;
+    failed?: number;
+    bytesSaved?: number;
+    currentTitle?: string;
 }
 
 export type GifFolderRestoreSource = "link" | "checkpoint" | "upload";
@@ -160,10 +225,7 @@ export interface GifFolderFileDirectory {
     files: Record<string, File>;
 }
 
-export type GifFolderDirectory =
-    | FileSystemDirectoryHandle
-    | GifFolderFileDirectory
-    | string;
+export type GifFolderDirectory = FileSystemDirectoryHandle | GifFolderFileDirectory | string;
 
 const MAX_BACKUP_ENTRIES = 50_000;
 export const MAX_V2_EXPORT_BYTES = 5 * 1024 * 1024;
@@ -189,12 +251,14 @@ function isSafeManifestFilename(value: unknown): value is string {
         value.includes("\\") ||
         /[<>:"|?*\u0000-\u001f]/.test(value) ||
         /[. ]$/.test(value)
-    ) return false;
+    )
+        return false;
     if (
         normalized === "gif-vault-export.json" ||
         normalized.startsWith(".gif-vault-staging-") ||
         normalized.startsWith(".gif-vault-")
-    ) return false;
+    )
+        return false;
     return !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(value);
 }
 
@@ -209,74 +273,87 @@ function isHttpUrl(value: unknown) {
 }
 
 function validOptionalNumber(value: unknown) {
-    return value === undefined ||
-        (
-            typeof value === "number" &&
+    return (
+        value === undefined ||
+        (typeof value === "number" &&
             Number.isFinite(value) &&
             Number.isInteger(value) &&
             value >= 0 &&
-            value <= 0xffffffff
-        );
+            value <= 0xffffffff)
+    );
 }
 
 function isValidLibrary(value: unknown) {
     if (!isPlainRecord(value)) return false;
-    if (!Array.isArray(value.folders) || value.folders.length > 1000)
+    if (!Array.isArray(value.folders) || value.folders.length > 1000) return false;
+    if (value.folders.some((folder) => typeof folder !== "string" || folder.length > 100))
         return false;
-    if (value.folders.some(folder => typeof folder !== "string" || folder.length > 100))
-        return false;
-    if (!isPlainRecord(value.assignments))
-        return false;
-    if (Object.entries(value.assignments).some(([key, folders]) =>
-        key.length > 8192 ||
-        (
-            typeof folders === "string"
-                ? folders.length > 100
-                : !Array.isArray(folders) ||
-                    folders.length > 1000 ||
-                    folders.some(folder => typeof folder !== "string" || folder.length > 100)
+    if (!isPlainRecord(value.assignments)) return false;
+    if (
+        Object.entries(value.assignments).some(
+            ([key, folders]) =>
+                key.length > 8192 ||
+                (typeof folders === "string"
+                    ? folders.length > 100
+                    : !Array.isArray(folders) ||
+                      folders.length > 1000 ||
+                      folders.some((folder) => typeof folder !== "string" || folder.length > 100)),
         )
-    )) return false;
-    if (!isPlainRecord(value.titleOverrides))
+    )
         return false;
-    if (Object.entries(value.titleOverrides).some(([key, title]) =>
-        key.length > 8192 ||
-        typeof title !== "string" ||
-        title.length > 500
-    )) return false;
+    if (!isPlainRecord(value.titleOverrides)) return false;
+    if (
+        Object.entries(value.titleOverrides).some(
+            ([key, title]) => key.length > 8192 || typeof title !== "string" || title.length > 500,
+        )
+    )
+        return false;
     if (value.folderIds !== undefined) {
         if (!isPlainRecord(value.folderIds)) return false;
-        if (Object.entries(value.folderIds).some(([name, id]) =>
-            name.length > 100 ||
-            typeof id !== "string" ||
-            id.length === 0 ||
-            id.length > 100
-        )) return false;
+        if (
+            Object.entries(value.folderIds).some(
+                ([name, id]) =>
+                    name.length > 100 ||
+                    typeof id !== "string" ||
+                    id.length === 0 ||
+                    id.length > 100,
+            )
+        )
+            return false;
     }
     if (value.folderNamesById !== undefined) {
         if (!isPlainRecord(value.folderNamesById)) return false;
-        if (Object.entries(value.folderNamesById).some(([id, name]) =>
-            id.length > 100 ||
-            typeof name !== "string" ||
-            name.length === 0 ||
-            name.length > 100
-        )) return false;
+        if (
+            Object.entries(value.folderNamesById).some(
+                ([id, name]) =>
+                    id.length > 100 ||
+                    typeof name !== "string" ||
+                    name.length === 0 ||
+                    name.length > 100,
+            )
+        )
+            return false;
     }
     if (value.folderAssignmentsById !== undefined) {
         if (!isPlainRecord(value.folderAssignmentsById)) return false;
-        if (Object.entries(value.folderAssignmentsById).some(([key, ids]) =>
-            key.length > 8192 ||
-            !Array.isArray(ids) ||
-            ids.length > 1000 ||
-            ids.some(id => typeof id !== "string" || id.length > 100)
-        )) return false;
+        if (
+            Object.entries(value.folderAssignmentsById).some(
+                ([key, ids]) =>
+                    key.length > 8192 ||
+                    !Array.isArray(ids) ||
+                    ids.length > 1000 ||
+                    ids.some((id) => typeof id !== "string" || id.length > 100),
+            )
+        )
+            return false;
     }
     if (
         value.layoutSize !== undefined &&
         value.layoutSize !== "small" &&
         value.layoutSize !== "medium" &&
         value.layoutSize !== "large"
-    ) return false;
+    )
+        return false;
     return true;
 }
 
@@ -294,16 +371,18 @@ function validFavoriteMap(value: unknown): value is Record<string, Record<string
             !validOptionalNumber(favorite.order) ||
             !validOptionalNumber(favorite.width) ||
             !validOptionalNumber(favorite.height)
-        ) return false;
+        )
+            return false;
         for (const field of ["src", "url", "downloadUrl", "previewUrl"]) {
-            if (favorite[field] !== undefined && !isHttpUrl(favorite[field]))
-                return false;
+            if (favorite[field] !== undefined && !isHttpUrl(favorite[field])) return false;
         }
-        if (typeof favorite.format !== "undefined" &&
+        if (
+            typeof favorite.format !== "undefined" &&
             (typeof favorite.format !== "number" ||
                 !Number.isInteger(favorite.format) ||
                 favorite.format < 1 ||
-                favorite.format > 2))
+                favorite.format > 2)
+        )
             return false;
     }
     return true;
@@ -327,7 +406,8 @@ function normalizeV2Library(value: unknown): GifLibraryData | undefined {
             !folder.name.trim() ||
             utf8Length(folder.name) > 100 ||
             /^(all|unfiled)$/i.test(folder.name.trim())
-        ) return;
+        )
+            return;
         const name = folder.name.trim();
         const nameIdentity = name.toLocaleLowerCase();
         if (usedNames.has(nameIdentity) || usedIds.has(folder.id)) return;
@@ -338,7 +418,11 @@ function normalizeV2Library(value: unknown): GifLibraryData | undefined {
         folderNamesById[folder.id] = name;
     }
     if (!isPlainRecord(value.assignments) || !isPlainRecord(value.titleOverrides)) return;
-    if (value.layoutSize !== "small" && value.layoutSize !== "medium" && value.layoutSize !== "large")
+    if (
+        value.layoutSize !== "small" &&
+        value.layoutSize !== "medium" &&
+        value.layoutSize !== "large"
+    )
         return;
 
     const assignments: Record<string, string[]> = Object.create(null);
@@ -346,10 +430,11 @@ function normalizeV2Library(value: unknown): GifLibraryData | undefined {
     for (const [key, ids] of Object.entries(value.assignments)) {
         if (!key || utf8Length(key) > 8192 || !Array.isArray(ids) || ids.length > 1000) return;
         const validIds = [...new Set(ids)];
-        if (validIds.some(id => typeof id !== "string" || !Object.hasOwn(folderNamesById, id))) return;
+        if (validIds.some((id) => typeof id !== "string" || !Object.hasOwn(folderNamesById, id)))
+            return;
         folderAssignmentsById[key] = validIds as string[];
         assignments[key] = (validIds as string[])
-            .map(id => folderNamesById[id])
+            .map((id) => folderNamesById[id])
             .filter((name): name is string => typeof name === "string");
     }
     const titleOverrides: Record<string, string> = Object.create(null);
@@ -360,10 +445,19 @@ function normalizeV2Library(value: unknown): GifLibraryData | undefined {
             typeof title !== "string" ||
             !title.trim() ||
             utf8Length(title) > 500
-        ) return;
+        )
+            return;
         titleOverrides[key] = title;
     }
-    return { folders, assignments, titleOverrides, layoutSize: value.layoutSize, folderIds, folderNamesById, folderAssignmentsById };
+    return {
+        folders,
+        assignments,
+        titleOverrides,
+        layoutSize: value.layoutSize,
+        folderIds,
+        folderNamesById,
+        folderAssignmentsById,
+    };
 }
 
 function decodeHybridLibrary(value: unknown): GifLibraryData | undefined {
@@ -402,21 +496,31 @@ function decodeHybridLibrary(value: unknown): GifLibraryData | undefined {
         const candidates: string[] = [];
         const suppliedId = legacy.folderIds?.[name];
         if (typeof suppliedId === "string") candidates.push(suppliedId);
-        if (typeof suppliedId === "string" &&
+        if (
+            typeof suppliedId === "string" &&
             typeof legacy.folderNamesById?.[suppliedId] === "string" &&
-            legacy.folderNamesById[suppliedId].trim().toLocaleLowerCase() !== name.toLocaleLowerCase())
+            legacy.folderNamesById[suppliedId].trim().toLocaleLowerCase() !==
+                name.toLocaleLowerCase()
+        )
             return;
         for (const [id, named] of Object.entries(legacy.folderNamesById ?? {})) {
-            if (typeof named === "string" && named.trim().toLocaleLowerCase() === name.toLocaleLowerCase())
+            if (
+                typeof named === "string" &&
+                named.trim().toLocaleLowerCase() === name.toLocaleLowerCase()
+            )
                 candidates.push(id);
         }
         const unique = [...new Set(candidates)];
         if (unique.length > 1) {
-            const stable = unique.find(id => !usedIds.has(id));
+            const stable = unique.find((id) => !usedIds.has(id));
             if (!stable) return;
             for (const id of unique) {
-                if (id !== stable && legacy.folderNamesById?.[id] &&
-                    legacy.folderNamesById[id].trim().toLocaleLowerCase() !== name.toLocaleLowerCase())
+                if (
+                    id !== stable &&
+                    legacy.folderNamesById?.[id] &&
+                    legacy.folderNamesById[id].trim().toLocaleLowerCase() !==
+                        name.toLocaleLowerCase()
+                )
                     return;
             }
         }
@@ -433,11 +537,17 @@ function decodeHybridLibrary(value: unknown): GifLibraryData | undefined {
     const folderAssignmentsById: Record<string, string[]> = Object.create(null);
     for (const [key, names] of Object.entries(legacy.assignments ?? {})) {
         const values = typeof names === "string" ? [names] : Array.isArray(names) ? names : [];
-        const valid = [...new Set(values.flatMap(name =>
-            typeof name === "string"
-                ? (folderAliases.get(name.trim().toLocaleLowerCase()) ? [folderAliases.get(name.trim().toLocaleLowerCase())!] : [])
-                : []
-        ))];
+        const valid = [
+            ...new Set(
+                values.flatMap((name) =>
+                    typeof name === "string"
+                        ? folderAliases.get(name.trim().toLocaleLowerCase())
+                            ? [folderAliases.get(name.trim().toLocaleLowerCase())!]
+                            : []
+                        : [],
+                ),
+            ),
+        ];
         if (valid.length) assignments[key] = valid;
     }
     for (const [key, ids] of Object.entries(legacy.folderAssignmentsById ?? {})) {
@@ -446,16 +556,17 @@ function decodeHybridLibrary(value: unknown): GifLibraryData | undefined {
         for (const id of ids) {
             if (typeof id !== "string") continue;
             const name = legacy.folderNamesById?.[id];
-            const canonicalName = typeof name === "string"
-                ? folderAliases.get(name.trim().toLocaleLowerCase())
-                : undefined;
+            const canonicalName =
+                typeof name === "string"
+                    ? folderAliases.get(name.trim().toLocaleLowerCase())
+                    : undefined;
             const canonicalId = canonicalName ? folderIds[canonicalName] : undefined;
             if (canonicalId) valid.push(canonicalId);
         }
         if (valid.length) folderAssignmentsById[key] = [...new Set(valid)];
     }
     for (const [key, names] of Object.entries(assignments)) {
-        const ids = names.map(name => folderIds[name]).filter((id): id is string => !!id);
+        const ids = names.map((name) => folderIds[name]).filter((id): id is string => !!id);
         folderAssignmentsById[key] = [...new Set([...(folderAssignmentsById[key] ?? []), ...ids])];
     }
     const titleOverrides: Record<string, string> = Object.create(null);
@@ -463,21 +574,32 @@ function decodeHybridLibrary(value: unknown): GifLibraryData | undefined {
         if (typeof title === "string" && title.trim() && utf8Length(title) <= 500)
             titleOverrides[key] = title;
     }
-    return { folders, assignments, titleOverrides, layoutSize: legacy.layoutSize ?? "small", folderIds, folderNamesById, folderAssignmentsById };
+    return {
+        folders,
+        assignments,
+        titleOverrides,
+        layoutSize: legacy.layoutSize ?? "small",
+        folderIds,
+        folderNamesById,
+        folderAssignmentsById,
+    };
 }
 
 export function encodeGifV2Library(library: GifLibraryData): GifV2Library {
     if (
         library.folders.length > 1000 ||
-        library.folders.some(folder => !folder.trim() || utf8Length(folder) > 100)
-    ) throw new Error("The GIF Vault folder metadata cannot be encoded.");
+        library.folders.some((folder) => !folder.trim() || utf8Length(folder) > 100)
+    )
+        throw new Error("The GIF Vault folder metadata cannot be encoded.");
     const folders: GifV2Folder[] = [];
     const usedIds = new Set<string>();
     const usedNames = new Set<string>();
     for (const [index, name] of library.folders.entries()) {
-        if (/^(all|unfiled)$/i.test(name.trim())) throw new Error("The GIF Vault folder metadata cannot be encoded.");
+        if (/^(all|unfiled)$/i.test(name.trim()))
+            throw new Error("The GIF Vault folder metadata cannot be encoded.");
         const identity = name.trim().toLocaleLowerCase();
-        if (usedNames.has(identity)) throw new Error("The GIF Vault folder metadata contains duplicate names.");
+        if (usedNames.has(identity))
+            throw new Error("The GIF Vault folder metadata contains duplicate names.");
         usedNames.add(identity);
         const id = library.folderIds?.[name] ?? `folder-${index + 1}`;
         if (!id || utf8Length(id) > 100 || usedIds.has(id))
@@ -487,23 +609,33 @@ export function encodeGifV2Library(library: GifLibraryData): GifV2Library {
     }
     const assignments: Record<string, string[]> = Object.create(null);
     for (const [key, names] of Object.entries(library.folderAssignmentsById ?? {})) {
-        if (!key || utf8Length(key) > 8192) throw new Error("The GIF Vault assignment key is invalid.");
-        const ids = [...new Set(names)].filter(id => usedIds.has(id));
-        if (ids.length !== names.length) throw new Error("The GIF Vault assignment references an unknown folder.");
-        const nameIds = [...new Set((library.assignments[key] ?? []).flatMap(name =>
-            library.folderIds?.[name] ? [library.folderIds[name]] : []
-        ))];
-        if (nameIds.length && nameIds.some(id => !ids.includes(id))) {
+        if (!key || utf8Length(key) > 8192)
+            throw new Error("The GIF Vault assignment key is invalid.");
+        const ids = [...new Set(names)].filter((id) => usedIds.has(id));
+        if (ids.length !== names.length)
+            throw new Error("The GIF Vault assignment references an unknown folder.");
+        const nameIds = [
+            ...new Set(
+                (library.assignments[key] ?? []).flatMap((name) =>
+                    library.folderIds?.[name] ? [library.folderIds[name]] : [],
+                ),
+            ),
+        ];
+        if (nameIds.length && nameIds.some((id) => !ids.includes(id))) {
             throw new Error("The GIF Vault library contains conflicting folder assignments.");
         }
         if (ids.length) assignments[key] = ids;
     }
     for (const [key, names] of Object.entries(library.assignments)) {
         if (Object.hasOwn(assignments, key)) continue;
-        const ids = [...new Set(names.flatMap(name => {
-            const id = library.folderIds?.[name];
-            return id && usedIds.has(id) ? [id] : [];
-        }))];
+        const ids = [
+            ...new Set(
+                names.flatMap((name) => {
+                    const id = library.folderIds?.[name];
+                    return id && usedIds.has(id) ? [id] : [];
+                }),
+            ),
+        ];
         if (ids.length) assignments[key] = ids;
     }
     const titleOverrides: Record<string, string> = Object.create(null);
@@ -537,19 +669,31 @@ export function encodeGifV2FolderManifest(
         title: string;
         size?: number;
         sha256?: string;
+        mediaFormat?: string;
+        width?: number;
+        height?: number;
+        compressionTargetBytes?: number;
+        compressionProfile?: string;
+        compressionApplied?: boolean;
+        compressionOriginalSize?: number;
     }> = [],
 ): Record<string, unknown> {
     if (!validFavoriteMap(favoriteGifs)) throw new Error("The GIF favorite backup is invalid.");
     const encodedLibrary = encodeGifV2Library(library);
-    const encodedFiles = files.map(file => {
+    const encodedFiles = files.map((file) => {
         if (!isSafeManifestFilename(file.filename) || utf8Length(file.key) > 8192)
             throw new Error("The GIF folder manifest contains invalid file metadata.");
-        const folderIds = [...new Set(
-            (library.folderAssignmentsById?.[file.key] ??
-                (library.assignments[file.key] ?? [])
-                    .map(name => encodedLibrary.folders.find(folder => folder.name === name)?.id)
-                    .filter((id): id is string => !!id)),
-        )];
+        const folderIds = [
+            ...new Set(
+                library.folderAssignmentsById?.[file.key] ??
+                    (library.assignments[file.key] ?? [])
+                        .map(
+                            (name) =>
+                                encodedLibrary.folders.find((folder) => folder.name === name)?.id,
+                        )
+                        .filter((id): id is string => !!id),
+            ),
+        ];
         return {
             index: file.index,
             filename: file.filename,
@@ -558,6 +702,21 @@ export function encodeGifV2FolderManifest(
             folderIds,
             ...(file.size !== undefined ? { size: file.size } : {}),
             ...(file.sha256 !== undefined ? { sha256: file.sha256 } : {}),
+            ...(file.mediaFormat !== undefined ? { mediaFormat: file.mediaFormat } : {}),
+            ...(file.width !== undefined ? { width: file.width } : {}),
+            ...(file.height !== undefined ? { height: file.height } : {}),
+            ...(file.compressionTargetBytes !== undefined
+                ? { compressionTargetBytes: file.compressionTargetBytes }
+                : {}),
+            ...(file.compressionProfile !== undefined
+                ? { compressionProfile: file.compressionProfile }
+                : {}),
+            ...(file.compressionApplied !== undefined
+                ? { compressionApplied: file.compressionApplied }
+                : {}),
+            ...(file.compressionOriginalSize !== undefined
+                ? { compressionOriginalSize: file.compressionOriginalSize }
+                : {}),
         };
     });
     return {
@@ -593,6 +752,13 @@ export function serializeGifV2FolderManifest(
         title: string;
         size?: number;
         sha256?: string;
+        mediaFormat?: string;
+        width?: number;
+        height?: number;
+        compressionTargetBytes?: number;
+        compressionProfile?: string;
+        compressionApplied?: boolean;
+        compressionOriginalSize?: number;
     }> = [],
     extra: Record<string, unknown> = {},
 ): string {
@@ -600,9 +766,13 @@ export function serializeGifV2FolderManifest(
         ...encodeGifV2FolderManifest(favoriteGifs, library, files),
         ...extra,
     };
-    if (!isPlainRecord(manifest.favoriteGifs) ||
-        Object.keys(manifest.favoriteGifs).length > MAX_BACKUP_ENTRIES)
-        throw new Error("The GIF folder manifest favorite metadata exceeds the export entry limit.");
+    if (
+        !isPlainRecord(manifest.favoriteGifs) ||
+        Object.keys(manifest.favoriteGifs).length > MAX_BACKUP_ENTRIES
+    )
+        throw new Error(
+            "The GIF folder manifest favorite metadata exceeds the export entry limit.",
+        );
     const serialized = JSON.stringify(manifest, null, 2);
     if (utf8Length(serialized) > MAX_V2_EXPORT_BYTES)
         throw new Error("The GIF folder manifest exceeds the export byte limit.");
@@ -615,7 +785,9 @@ export function serializeGifV2FolderManifest(
         throw new Error("The GIF folder manifest failed strict canonical-v2 validation.");
     for (const file of parsed.files) {
         if (!file.folderIds || file.folderIds.length > 100)
-            throw new Error("The GIF folder manifest contains invalid file-level folder recovery metadata.");
+            throw new Error(
+                "The GIF folder manifest contains invalid file-level folder recovery metadata.",
+            );
     }
     return serialized;
 }
@@ -628,10 +800,8 @@ export function decodeGifFolderManifestLibrary(
     value: unknown,
     version: number,
 ): GifLibraryData | undefined {
-    if (version === BACKUP_VERSION)
-        return normalizeV2Library(value);
-    if (version === LEGACY_BACKUP_VERSION)
-        return decodeHybridLibrary(value);
+    if (version === BACKUP_VERSION) return normalizeV2Library(value);
+    if (version === LEGACY_BACKUP_VERSION) return decodeHybridLibrary(value);
 }
 
 export function parseGifJsonBackup(value: unknown): GifJsonBackup | undefined {
@@ -661,8 +831,7 @@ export function parseGifFolderManifest(value: unknown): GifFolderManifest | unde
 
     let library: GifLibraryData | undefined;
     if (value.library !== undefined) {
-        if (value.version === BACKUP_VERSION)
-            library = normalizeV2Library(value.library);
+        if (value.version === BACKUP_VERSION) library = normalizeV2Library(value.library);
         else if (value.version === LEGACY_BACKUP_VERSION)
             library = decodeHybridLibrary(value.library);
         if (!library) return;
@@ -691,37 +860,102 @@ export function parseGifFolderManifest(value: unknown): GifFolderManifest | unde
                         file.size < 0 ||
                         file.size > 1024 * 1024 * 1024)) ||
                 (file.sha256 !== undefined &&
-                    (typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(file.sha256)))
-            ) return;
+                    (typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(file.sha256))) ||
+                (file.mediaFormat !== undefined &&
+                    (typeof file.mediaFormat !== "string" ||
+                        !/^[a-z0-9]{1,10}$/i.test(file.mediaFormat))) ||
+                (file.width !== undefined &&
+                    (typeof file.width !== "number" ||
+                        !Number.isInteger(file.width) ||
+                        file.width < 1 ||
+                        file.width > 0xffffffff)) ||
+                (file.height !== undefined &&
+                    (typeof file.height !== "number" ||
+                        !Number.isInteger(file.height) ||
+                        file.height < 1 ||
+                        file.height > 0xffffffff)) ||
+                (file.compressionTargetBytes !== undefined &&
+                    (typeof file.compressionTargetBytes !== "number" ||
+                        !Number.isInteger(file.compressionTargetBytes) ||
+                        file.compressionTargetBytes < 1024 * 1024 ||
+                        file.compressionTargetBytes > 80 * 1024 * 1024)) ||
+                (file.compressionApplied !== undefined &&
+                    typeof file.compressionApplied !== "boolean") ||
+                (file.compressionProfile !== undefined &&
+                    (typeof file.compressionProfile !== "string" ||
+                        file.compressionProfile.length > 256 ||
+                        !/^[a-z0-9._+-]+$/i.test(file.compressionProfile))) ||
+                (file.compressionOriginalSize !== undefined &&
+                    (typeof file.compressionOriginalSize !== "number" ||
+                        !Number.isInteger(file.compressionOriginalSize) ||
+                        file.compressionOriginalSize < 0 ||
+                        file.compressionOriginalSize > 1024 * 1024 * 1024)) ||
+                (file.compressionApplied === true &&
+                    (file.compressionTargetBytes === undefined ||
+                        file.compressionOriginalSize === undefined ||
+                        typeof file.mediaFormat !== "string" ||
+                        (file.mediaFormat !== "gif" && file.mediaFormat !== "webp") ||
+                        typeof file.width !== "number" ||
+                        typeof file.height !== "number" ||
+                        file.size === undefined ||
+                        file.size > file.compressionTargetBytes ||
+                        file.compressionOriginalSize <= file.size)) ||
+                (file.compressionTargetBytes !== undefined &&
+                    (file.compressionApplied === undefined ||
+                        file.compressionOriginalSize === undefined ||
+                        file.mediaFormat === undefined ||
+                        (file.compressionApplied === false &&
+                            file.compressionOriginalSize !== file.size))) ||
+                (file.compressionProfile !== undefined &&
+                    file.compressionTargetBytes === undefined) ||
+                (file.compressionTargetBytes === undefined &&
+                    (file.compressionApplied !== undefined ||
+                        file.compressionOriginalSize !== undefined))
+            )
+                return;
             const normalizedFilename = normalizeGifVaultFilename(file.filename);
             if (filenames.has(normalizedFilename) || keys.has(file.key)) return;
             filenames.add(normalizedFilename);
             keys.add(file.key);
             if (value.version === BACKUP_VERSION) {
                 if (file.folders !== undefined || file.folderIds === undefined) return;
-                if (!Array.isArray(file.folderIds) || file.folderIds.length > 100)
-                    return;
+                if (!Array.isArray(file.folderIds) || file.folderIds.length > 100) return;
                 const uniqueFolderIds = [...new Set(file.folderIds)];
                 if (
                     uniqueFolderIds.length !== file.folderIds.length ||
-                    uniqueFolderIds.some(id => typeof id !== "string" || !library?.folderIds || !Object.values(library.folderIds).includes(id))
-                ) return;
-                const canonicalFolderIds = [...new Set(
-                    library?.folderAssignmentsById?.[file.key] ??
-                    (library?.assignments[file.key] ?? [])
-                        .map(name => library?.folderIds?.[name])
-                        .filter((id): id is string => typeof id === "string")
-                )].sort();
+                    uniqueFolderIds.some(
+                        (id) =>
+                            typeof id !== "string" ||
+                            !library?.folderIds ||
+                            !Object.values(library.folderIds).includes(id),
+                    )
+                )
+                    return;
+                const canonicalFolderIds = [
+                    ...new Set(
+                        library?.folderAssignmentsById?.[file.key] ??
+                            (library?.assignments[file.key] ?? [])
+                                .map((name) => library?.folderIds?.[name])
+                                .filter((id): id is string => typeof id === "string"),
+                    ),
+                ].sort();
                 if (
                     canonicalFolderIds.length &&
                     (canonicalFolderIds.length !== uniqueFolderIds.length ||
-                        canonicalFolderIds.some((id, index) => id !== [...uniqueFolderIds].sort()[index]))
-                ) return;
+                        canonicalFolderIds.some(
+                            (id, index) => id !== [...uniqueFolderIds].sort()[index],
+                        ))
+                )
+                    return;
             } else {
-                if (file.folders !== undefined &&
+                if (
+                    file.folders !== undefined &&
                     (!Array.isArray(file.folders) ||
                         file.folders.length > 100 ||
-                        file.folders.some(folder => typeof folder !== "string" || utf8Length(folder) > 100)))
+                        file.folders.some(
+                            (folder) => typeof folder !== "string" || utf8Length(folder) > 100,
+                        ))
+                )
                     return;
             }
         }
@@ -745,8 +979,18 @@ export const EMPTY_LIBRARY: GifLibraryData = {
 export interface GifFolderExportProgress {
     completed: number;
     total: number;
-    phase: "preparing" | "downloading" | "manifest" | "finalizing" | "complete" | "cancelled" | "error";
+    phase:
+        | "preparing"
+        | "downloading"
+        | "manifest"
+        | "finalizing"
+        | "complete"
+        | "cancelled"
+        | "error";
     failed?: number;
+    compressed?: number;
+    unchanged?: number;
+    bytesSaved?: number;
 }
 
 export type WindowWithDirectoryPicker = Window & {

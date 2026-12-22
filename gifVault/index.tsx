@@ -183,6 +183,7 @@ async function addGifToFolder({
     contentType,
     width,
     height,
+    previewUrl,
 }: {
     gifUrl: string;
     folder: string;
@@ -190,6 +191,7 @@ async function addGifToFolder({
     contentType?: string;
     width?: number;
     height?: number;
+    previewUrl?: string;
 }) {
     let favoritedForThisAction = false;
     try {
@@ -205,8 +207,12 @@ async function addGifToFolder({
         const existingFavorite = Object.entries(getNativeFavoriteMap()).find(
             ([key, value]) => isRecord(value) && getFavoriteIdentityUrl(key, value) === favoriteUrl,
         );
+        const updateExistingPreview = !!previewUrl &&
+            !!existingFavorite &&
+            isRecord(existingFavorite[1]) &&
+            existingFavorite[1].src === gifUrl;
         let nativeFavoriteCreated = false;
-        if (!existingFavorite) {
+        if (!existingFavorite || updateExistingPreview) {
             if (!isGifVaultAccountCurrent(accountId))
                 throw new Error("The Discord account changed. Try again.");
             await UserSettingsActionCreators.FrecencyUserSettingsActionCreators.updateAsync(
@@ -224,11 +230,23 @@ async function addGifToFolder({
                             isRecord(value) &&
                             getFavoriteIdentityUrl(key, value) === favoriteUrl,
                     );
-                    if (existing) return;
+                    if (existing) {
+                        if (
+                            previewUrl &&
+                            isRecord(existing[1]) &&
+                            existing[1].src === gifUrl
+                        ) {
+                            gifs[existing[0]] = FavoriteGIFProto.create({
+                                ...existing[1],
+                                src: previewUrl,
+                            });
+                        }
+                        return;
+                    }
 
                     gifs[favoriteUrl] = FavoriteGIFProto.create({
                         format: getGifFavoriteFormat(contentType, gifUrl),
-                        src: gifUrl,
+                        src: previewUrl ?? gifUrl,
                         width: positiveDimensionOr32(width),
                         height: positiveDimensionOr32(height),
                         order: getNextFavoriteOrder(gifs),
@@ -357,6 +375,7 @@ const patchGifContextMenu: NavContextMenuPatchCallback = (
                         contentType: media.contentType,
                         width: media.width,
                         height: media.height,
+                        previewUrl: media.previewUrl,
                     })}
                 />
             ))}

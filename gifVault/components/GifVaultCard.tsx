@@ -19,6 +19,7 @@ import {
     acquireGifPreview,
     getGifGridMaxLoadMs,
     getGifGridPreviewMode,
+    getGifVideoPosterUrl,
     type GifPreviewKind,
     type GifPreviewLease,
     type GifPreviewSnapshot,
@@ -84,7 +85,7 @@ function StandardGifPreview({
 
     function tryFallback() {
         if (fallbackUrls.length === 0) {
-            const candidates = getGifPreviewFallbackCandidates(gif, mediaUrl);
+            const candidates = getPreviewFallbackSources(gif, mediaUrl);
             if (!candidates.length) {
                 setFailed(true);
                 return;
@@ -124,7 +125,10 @@ function StandardGifPreview({
             <video
                 className="vc-gif-vault-preview"
                 src={mediaUrl}
-                poster={httpUrl(gif.previewUrl) || undefined}
+                poster={
+                    getGifVideoPosterUrl(mediaUrl) ??
+                    (isGifVideoUrl(gif.previewUrl) ? undefined : httpUrl(gif.previewUrl))
+                }
                 muted
                 loop
                 autoPlay
@@ -291,15 +295,26 @@ function getPreviewSources(gif: FavoriteGif, primaryUrl: string | undefined) {
     if (!primaryUrl) return { urls: [] as string[], kinds: [] as GifPreviewKind[] };
     const urls = [
         primaryUrl,
-        ...getGifPreviewFallbackCandidates(gif, primaryUrl)
-            .map(httpUrl)
-            .filter((url): url is string => !!url),
+        ...getPreviewFallbackSources(gif, primaryUrl),
     ].filter((url, index, sources) => sources.indexOf(url) === index);
 
     return {
         urls,
         kinds: urls.map(url => isGifVideoUrl(url) ? "video" : "image") as GifPreviewKind[],
     };
+}
+
+function getPreviewFallbackSources(gif: FavoriteGif, mediaUrl: string) {
+    const urls: string[] = [];
+    for (const candidate of [
+        getGifVideoPosterUrl(mediaUrl),
+        ...getGifPreviewFallbackCandidates(gif, mediaUrl),
+    ]) {
+        const url = httpUrl(candidate);
+        if (url && url !== mediaUrl && !urls.includes(url))
+            urls.push(url);
+    }
+    return urls;
 }
 
 function getReadyAt(snapshot: GifPreviewSnapshot) {
@@ -854,7 +869,7 @@ export function GifVaultCard({
                             onChange={onTitleDraftChange}
                             placeholder="GIF title"
                             maxLength={100}
-                            inputClassName="vc-gif-vault-titleInput"
+                            className="vc-gif-vault-titleInput"
                         />
                         <button
                             type="button"

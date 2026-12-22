@@ -11,9 +11,16 @@ const MAX_EXPORT_MANIFEST_BYTES = 5 * 1024 * 1024;
 export const MAX_LEGACY_EXPORT_REUSE_BYTES = 128 * 1024 * 1024;
 
 export interface ExistingGifExportEntry {
-        filename: string;
-        size?: number;
-        sha256?: string;
+    filename: string;
+    size?: number;
+    sha256?: string;
+    mediaFormat?: string;
+    width?: number;
+    height?: number;
+    compressionTargetBytes?: number;
+    compressionProfile?: string;
+    compressionApplied?: boolean;
+    compressionOriginalSize?: number;
 }
 
 export interface GifExportFileReadAdapter {
@@ -53,6 +60,21 @@ export async function readExistingGifExportIndex(
                 filename: file.filename,
                 size: typeof file.size === "number" ? file.size : undefined,
                 sha256: typeof file.sha256 === "string" ? file.sha256 : undefined,
+                mediaFormat: typeof file.mediaFormat === "string" ? file.mediaFormat : undefined,
+                width: typeof file.width === "number" ? file.width : undefined,
+                height: typeof file.height === "number" ? file.height : undefined,
+                compressionTargetBytes: typeof file.compressionTargetBytes === "number"
+                    ? file.compressionTargetBytes
+                    : undefined,
+                compressionProfile: typeof file.compressionProfile === "string"
+                    ? file.compressionProfile
+                    : undefined,
+                compressionApplied: typeof file.compressionApplied === "boolean"
+                    ? file.compressionApplied
+                    : undefined,
+                compressionOriginalSize: typeof file.compressionOriginalSize === "number"
+                    ? file.compressionOriginalSize
+                    : undefined,
             };
             if (byKey.has(file.key) && byKey.get(file.key)?.filename !== file.filename)
                 ambiguousKey.add(file.key);
@@ -178,6 +200,7 @@ export async function commitBrowserStagedExport(
     stagingName: string,
     filenames: string[],
     manifest: string,
+    replacementFilenames: string[] = [],
 ): Promise<{ cleanupWarning?: string }> {
     let previousManifest: Blob | undefined;
     try {
@@ -186,6 +209,14 @@ export async function commitBrowserStagedExport(
         if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
     }
     const published = new Set<string>();
+    const replaced = new Map<string, Blob>();
+    const replacements = new Set(replacementFilenames.map(normalizeGifVaultFilename));
+    if (replacementFilenames.some(filename =>
+        !filenames.some(candidate =>
+            normalizeGifVaultFilename(candidate) === normalizeGifVaultFilename(filename)
+        )
+    ))
+        throw new Error("The browser export replacement is missing from the staged export.");
     let manifestAttempted = false;
     try {
         const normalizedFilenames = new Set<string>();
@@ -195,8 +226,10 @@ export async function commitBrowserStagedExport(
                 throw new Error(`The browser export contains duplicate filename aliases: ${filename}`);
             normalizedFilenames.add(normalized);
             try {
-                await directory.getFileHandle(filename);
-                throw new Error(`The export target already exists: ${filename}`);
+                const existing = await directory.getFileHandle(filename);
+                if (!replacements.has(normalized))
+                    throw new Error(`The export target already exists: ${filename}`);
+                replaced.set(filename, await existing.getFile());
             } catch (error) {
                 if (!(error instanceof DOMException && error.name === "NotFoundError"))
                     throw error;
@@ -210,12 +243,15 @@ export async function commitBrowserStagedExport(
             }
         }
         for (const filename of filenames) {
-            try {
-                await directory.getFileHandle(filename);
-                throw new Error(`The export target already exists: ${filename}`);
-            } catch (error) {
-                if (!(error instanceof DOMException && error.name === "NotFoundError"))
-                    throw error;
+            const normalized = normalizeGifVaultFilename(filename);
+            if (!replacements.has(normalized)) {
+                try {
+                    await directory.getFileHandle(filename);
+                    throw new Error(`The export target already exists: ${filename}`);
+                } catch (error) {
+                    if (!(error instanceof DOMException && error.name === "NotFoundError"))
+                        throw error;
+                }
             }
             const stagedBlob = await (await stagingDirectory.getFileHandle(filename)).getFile();
             await writeBrowserDirectoryFile(directory, filename, stagedBlob);
@@ -238,6 +274,9 @@ export async function commitBrowserStagedExport(
             }
         }
 
+        for (const [filename, previousBlob] of replaced)
+            await writeBrowserDirectoryFile(directory, filename, previousBlob).catch(() => undefined);
+
         if (manifestRecoveryFailed) {
             throw new Error(
                 `The browser export manifest commit failed and its previous state could not be recovered; the published media was retained because the manifest state is uncertain. Commit error: ${error instanceof Error ? error.message : "unknown commit error"}. Recovery error: ${manifestRecoveryError instanceof Error ? manifestRecoveryError.message : "unknown recovery error"}`,
@@ -246,6 +285,7 @@ export async function commitBrowserStagedExport(
 
         const cleanupErrors: string[] = [];
         for (const filename of published) {
+            if (replaced.has(filename)) continue;
             try {
                 await directory.removeEntry(filename);
             } catch (cleanupError) {

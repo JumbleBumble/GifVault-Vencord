@@ -8,10 +8,20 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 
-import { dialog, IpcMainInvokeEvent } from "electron";
+import { dialog, IpcMainInvokeEvent, net } from "electron";
 
 import { MAX_NATIVE_RESTORE_FILE_BYTES } from "./data/restoreLimits";
 import { normalizeGifVaultFilename } from "./data/types";
+
+export {
+    cancelFfmpegCompression,
+    cancelFfmpegSetup,
+    compressGifWithFfmpeg,
+    getFfmpegSetupProgress,
+    getFfmpegStatus,
+    installFfmpeg,
+    removeFfmpeg,
+} from "./nativeFfmpeg";
 
 interface AuthorizedFolder {
     rootPath: string;
@@ -27,9 +37,105 @@ interface OwnedStagingDirectory {
     stagingPath: string;
 }
 
+export interface GifRequestOptions {
+    url: string;
+    method: "GET" | "HEAD";
+    range?: string;
+    timeoutMs: number;
+    maxBytes: number;
+}
+
+export interface GifRequestResult {
+    status: number;
+    statusText: string;
+    headers: Record<string, string>;
+    bytes?: Uint8Array;
+}
+
 const authorizedFolders = new Map<string, AuthorizedFolder>();
 const ownedStagingDirectories = new Map<string, OwnedStagingDirectory>();
 const AUTHORIZATION_TTL_MS = 30 * 60 * 1000;
+const GIF_VAULT_FAKE_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+export async function fetchGifRequest(
+    event: IpcMainInvokeEvent,
+    options: GifRequestOptions,
+): Promise<GifRequestResult> {
+    if (event.sender.isDestroyed())
+        throw new Error("The GIF Vault renderer is no longer available.");
+    if (!options ||
+        typeof options.url !== "string" ||
+        options.url.length > 4096 ||
+        (options.method !== "GET" && options.method !== "HEAD") ||
+        !Number.isSafeInteger(options.timeoutMs) ||
+        options.timeoutMs < 1000 ||
+        options.timeoutMs > 120_000 ||
+        !Number.isSafeInteger(options.maxBytes) ||
+        options.maxBytes < 1 ||
+        options.maxBytes > 100 * 1024 * 1024)
+        throw new Error("GIF Vault request options are invalid.");
+
+    let url: URL;
+    try {
+        url = new URL(options.url);
+    } catch {
+        throw new Error("GIF Vault media URL is invalid.");
+    }
+    if ((url.protocol !== "https:" && url.protocol !== "http:") ||
+        url.username ||
+        url.password ||
+        url.hostname.length > 253)
+        throw new Error("GIF Vault media URL is not allowed.");
+    if (options.range !== undefined &&
+        (typeof options.range !== "string" ||
+            options.range.length > 128 ||
+            !/^bytes=\d+-\d*$/.test(options.range)))
+        throw new Error("GIF Vault media range is invalid.");
+
+    const controller = new AbortController();
+    const timeout = setTimeout(
+        () => controller.abort(new DOMException("The GIF Vault request timed out.", "TimeoutError")),
+        options.timeoutMs,
+    );
+    try {
+        const headers = new Headers({
+            "User-Agent": GIF_VAULT_FAKE_USER_AGENT,
+            Accept: "image/*,video/*,*/*",
+        });
+        if (options.range) headers.set("Range", options.range);
+        const response = await net.fetch(url.toString(), {
+            method: options.method,
+            headers,
+            redirect: "follow",
+            signal: controller.signal,
+        });
+        const resultHeaders: Record<string, string> = {};
+        response.headers.forEach((value, name) => {
+            resultHeaders[name.toLowerCase()] = value;
+        });
+        let bytes: Uint8Array | undefined;
+        if (options.method === "GET") {
+            const declaredLength = Number(response.headers.get("content-length"));
+            if (Number.isSafeInteger(declaredLength) &&
+                declaredLength >= 0 &&
+                declaredLength > options.maxBytes)
+                throw new Error("GIF Vault media exceeds its download byte limit.");
+            const data = new Uint8Array(await response.arrayBuffer());
+            if (data.byteLength > options.maxBytes)
+                throw new Error("GIF Vault media exceeds its download byte limit.");
+            bytes = data;
+        }
+        return {
+            status: response.status,
+            statusText: response.statusText,
+            headers: resultHeaders,
+            bytes,
+        };
+    } finally {
+        clearTimeout(timeout);
+    }
+}
 
 function isSafeBasename(filename: string) {
     if (
@@ -316,6 +422,7 @@ export async function commitStagedExport(
     stagingId: string,
     manifest: string,
     filenames: string[],
+    replacementFilenames: string[] = [],
 ): Promise<{ committed: true; cleanupWarning?: string }> {
     if (!isSafeStagingId(stagingId))
         throw new Error("GIF Vault staging identifier is invalid.");
@@ -328,6 +435,11 @@ export async function commitStagedExport(
     const normalizedFilenames = filenames.map(normalizeGifVaultFilename);
     if (new Set(normalizedFilenames).size !== filenames.length)
         throw new Error("GIF Vault staged filenames contain duplicates.");
+    if (replacementFilenames.some(filename =>
+        !normalizedFilenames.includes(normalizeGifVaultFilename(filename))
+    ))
+        throw new Error("GIF Vault replacement filename is missing from the staged export.");
+    const replacements = new Set(replacementFilenames.map(normalizeGifVaultFilename));
 
     const rootPath = await getAuthorizedRoot(event, folderToken, "export");
     const stagingDirectory = path.join(rootPath, `.gif-vault-staging-${stagingId}`);
@@ -383,30 +495,64 @@ export async function commitStagedExport(
         filenames.some(filename => !stagedNames.includes(filename)))
         throw new Error("GIF Vault staging contents do not match the export.");
 
-    for (const filename of filenames) {
-        const stagedPath = path.join(stagingDirectory, filename);
-        const targetPath = path.join(rootPath, filename);
-        const stagedStat = await fs.lstat(stagedPath);
-        if (!stagedStat.isFile() || stagedStat.isSymbolicLink())
-            throw new Error("GIF Vault staged media is not a regular file.");
-        try {
-            const targetStat = await fs.lstat(targetPath);
-            if (!targetStat.isFile() || targetStat.isSymbolicLink())
-                throw new Error("GIF Vault export target is not a regular file.");
-            throw new Error("GIF Vault export target already exists.");
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-                throw error;
-        }
+    const replacedTargets = new Map<string, string>();
+    const publishedTargets: string[] = [];
+    try {
+        for (const filename of filenames) {
+            const stagedPath = path.join(stagingDirectory, filename);
+            const targetPath = path.join(rootPath, filename);
+            const stagedStat = await fs.lstat(stagedPath);
+            if (!stagedStat.isFile() || stagedStat.isSymbolicLink())
+                throw new Error("GIF Vault staged media is not a regular file.");
+            if (replacements.has(normalizeGifVaultFilename(filename))) {
+                const targetStat = await fs.lstat(targetPath).catch(error => {
+                    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+                    throw error;
+                });
+                if (!targetStat?.isFile() || targetStat.isSymbolicLink())
+                    throw new Error("GIF Vault replacement target is missing or unsafe.");
+                const backupPath = path.join(
+                    rootPath,
+                    `.gif-vault-replaced-${randomUUID()}.tmp`,
+                );
+                await fs.rename(targetPath, backupPath);
+                try {
+                    await fs.rename(stagedPath, targetPath);
+                    replacedTargets.set(targetPath, backupPath);
+                } catch (error) {
+                    await fs.rename(backupPath, targetPath).catch(() => undefined);
+                    throw error;
+                }
+                continue;
+            }
+            try {
+                const targetStat = await fs.lstat(targetPath);
+                if (!targetStat.isFile() || targetStat.isSymbolicLink())
+                    throw new Error("GIF Vault export target is not a regular file.");
+                throw new Error("GIF Vault export target already exists.");
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+                    throw error;
+            }
 
-        try {
-            await fs.link(stagedPath, targetPath);
-        } catch (error) {
-            throw new Error(
-                `Native hard-link publication is unsupported or failed for ${filename}: ${error instanceof Error ? error.message : "unknown filesystem error"}`,
-            );
+            try {
+                await fs.link(stagedPath, targetPath);
+                publishedTargets.push(targetPath);
+            } catch (error) {
+                throw new Error(
+                    `Native hard-link publication is unsupported or failed for ${filename}: ${error instanceof Error ? error.message : "unknown filesystem error"}`,
+                );
+            }
+            await fs.unlink(stagedPath);
         }
-        await fs.unlink(stagedPath);
+    } catch (error) {
+        for (const [targetPath, backupPath] of replacedTargets) {
+            await fs.rm(targetPath, { force: true }).catch(() => undefined);
+            await fs.rename(backupPath, targetPath).catch(() => undefined);
+        }
+        for (const targetPath of publishedTargets)
+            await fs.unlink(targetPath).catch(() => undefined);
+        throw error;
     }
 
     const manifestPath = path.join(rootPath, "gif-vault-export.json");
@@ -436,8 +582,17 @@ export async function commitStagedExport(
         await fs.rename(temporaryManifestPath, manifestPath);
     } catch (error) {
         await fs.rm(temporaryManifestPath, { force: true }).catch(() => undefined);
+        for (const [targetPath, backupPath] of replacedTargets) {
+            await fs.rm(targetPath, { force: true }).catch(() => undefined);
+            await fs.rename(backupPath, targetPath).catch(() => undefined);
+        }
+        for (const targetPath of publishedTargets)
+            await fs.unlink(targetPath).catch(() => undefined);
         throw error;
     }
+
+    for (const backupPath of replacedTargets.values())
+        await fs.rm(backupPath, { force: true }).catch(() => undefined);
 
     let cleanupWarning: string | undefined;
     try {

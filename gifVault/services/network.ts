@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { Native } from "../nativeApi";
+
+export const GIF_VAULT_FAKE_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 export type GifNetworkFailureKind =
     | "cancelled"
     | "timeout"
@@ -48,6 +53,33 @@ export async function fetchWithGifTimeout(
     init: RequestInit = {},
 ) {
     throwIfGifOperationAborted(signal);
+    const method = typeof init.method === "string" && init.method.toUpperCase() === "HEAD"
+        ? "HEAD"
+        : "GET";
+    const headers = new Headers(init.headers);
+    headers.set("User-Agent", GIF_VAULT_FAKE_USER_AGENT);
+    const range = headers.get("Range");
+    if (Native && method !== undefined) {
+        try {
+            const nativeResult = await Native.fetchGifRequest({
+                url,
+                method,
+                range: range ?? undefined,
+                timeoutMs: timeoutMilliseconds,
+                maxBytes: 100 * 1024 * 1024,
+            });
+            const responseHeaders = new Headers(nativeResult.headers);
+            const body = method === "HEAD" ? null : Uint8Array.from(nativeResult.bytes ?? []).buffer;
+            return new Response(body, {
+                status: nativeResult.status,
+                statusText: nativeResult.statusText,
+                headers: responseHeaders,
+            });
+        } catch (error) {
+            throwIfGifOperationAborted(signal);
+            throw error;
+        }
+    }
     const controller = new AbortController();
     const abortFromCaller = () => controller.abort(signal.reason);
     signal.addEventListener("abort", abortFromCaller, { once: true });
@@ -56,7 +88,12 @@ export async function fetchWithGifTimeout(
         timeoutMilliseconds,
     );
     try {
-        return await fetch(url, { ...init, signal: controller.signal });
+        return await fetch(url, {
+            ...init,
+            method,
+            headers,
+            signal: controller.signal,
+        });
     } finally {
         window.clearTimeout(timeout);
         signal.removeEventListener("abort", abortFromCaller);

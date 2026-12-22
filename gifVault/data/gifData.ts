@@ -243,7 +243,17 @@ export async function resolveGifSrcWithTimeout(gif: FavoriteGif, timeoutMillisec
 }
 
 export function isGifVideoUrl(url: string) {
-    return /\.(?:mp4|webm)(?:$|[?])/i.test(url);
+    if (!/\.(?:mp4|webm)(?:$|[?])/i.test(url)) return false;
+    try {
+        const parsed = new URL(url);
+        const hostname = parsed.hostname.toLocaleLowerCase();
+        return !(
+            parsed.searchParams.get("format")?.toLocaleLowerCase() === "webp" &&
+            (hostname === "media.discordapp.net" || hostname.endsWith(".discordapp.net"))
+        );
+    } catch {
+        return true;
+    }
 }
 
 export async function resolveGifPreviewUrl(

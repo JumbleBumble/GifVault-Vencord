@@ -39,6 +39,7 @@ import {
     isGifVaultAccountCurrent,
     updateAccountScopedData,
 } from "./accountStorage";
+import { createMediaCompressor, type MediaCompressionResult } from "./compression";
 import {
     commitBrowserStagedExport,
     createBrowserExportFileReadAdapter,
@@ -48,7 +49,7 @@ import {
     MAX_LEGACY_EXPORT_REUSE_BYTES,
     readExistingGifExportIndex,
 } from "./folderFiles";
-import { mergeImportedLibrary } from "./libraryMutations";
+import { mergeImportedLibrary, removeLibraryGifMetadata } from "./libraryMutations";
 import {
     cancelGifResponseBody,
     fetchGifWithRetry,
@@ -56,9 +57,77 @@ import {
     throwIfGifOperationAborted,
 } from "./network";
 
+type ExportCompression = {
+    compressor: ReturnType<typeof createMediaCompressor>;
+    targetBytes: number;
+    allowFpsReduction: boolean;
+    recompressExistingBackups: boolean;
+};
+
+export async function removeUnavailableFavorite(gifKey: string, accountId = getCurrentGifVaultAccountId()) {
+    if (!accountId)
+        throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
+    if (!isGifVaultAccountCurrent(accountId))
+        throw new DOMException("The Discord account changed.", "AbortError");
+
+    await UserSettingsActionCreators.FrecencyUserSettingsActionCreators.updateAsync(
+        "favoriteGifs",
+        current => {
+            if (!isGifVaultAccountCurrent(accountId))
+                throw new DOMException("The Discord account changed.", "AbortError");
+            if (!isRecord(current) || !isRecord(current.gifs))
+                throw new Error("Discord's favorite GIF settings are unavailable.");
+            delete current.gifs[gifKey];
+        },
+        0,
+    );
+
+    let nextLibrary: GifLibraryData | undefined;
+    await updateAccountScopedData<GifLibraryData>(
+        DATA_KEY,
+        old => {
+            const latest = readLibraryData(old);
+            nextLibrary = removeLibraryGifMetadata(latest, gifKey);
+            return nextLibrary;
+        },
+        accountId,
+    );
+    if (!nextLibrary)
+        throw new Error("GIF Vault metadata removal did not commit.");
+    cacheGifVaultFolders(nextLibrary.folders, accountId);
+}
+
 export interface VerifiedGifFavoriteReplacement {
     nativeKey: string;
     sourceIdentity: string;
+    requireSourceKeyMatch?: boolean;
+}
+
+export interface GifFolderExportOptions {
+    compressionTargetBytes?: number;
+    allowFpsReduction?: boolean;
+    recompressExistingBackups?: boolean;
+}
+
+function createExportCompression(
+    targetBytes: number | undefined,
+    signal: AbortSignal,
+    allowFpsReduction: boolean,
+    recompressExistingBackups = false,
+) {
+    if (targetBytes === undefined) return;
+    if (
+        !Number.isSafeInteger(targetBytes) ||
+        targetBytes < 1024 * 1024 ||
+        targetBytes > 80 * 1024 * 1024
+    )
+        throw new Error("The compression target must be between 1 and 80 MiB.");
+    return {
+        compressor: createMediaCompressor(signal),
+        targetBytes,
+        allowFpsReduction,
+        recompressExistingBackups,
+    };
 }
 
 export async function exportGifVaultBackup(accountId = getCurrentGifVaultAccountId()) {
@@ -111,27 +180,6 @@ export function getGifExportName(
     return gif.title?.trim() || "GIF";
 }
 
-function getGifExtension(contentType: string, url: string, format: number, detectedExtension?: string) {
-    if (detectedExtension) return detectedExtension;
-    const mimeExtensions: Record<string, string> = {
-        "image/avif": "avif",
-        "image/gif": "gif",
-        "image/jpeg": "jpg",
-        "image/png": "png",
-        "image/webp": "webp",
-        "video/mp4": "mp4",
-        "video/webm": "webm",
-    };
-    const mimeExtension = mimeExtensions[contentType.split(";")[0].trim().toLocaleLowerCase()];
-    if (mimeExtension) return mimeExtension;
-
-    const urlExtension = new URL(url).pathname
-        .match(/\.([a-z0-9]{1,5})$/i)?.[1]
-        ?.toLocaleLowerCase();
-    if (urlExtension && Object.values(mimeExtensions).includes(urlExtension)) return urlExtension;
-    return format === 2 ? "mp4" : "gif";
-}
-
 function getStableExportIdentity(gif: FavoriteGif) {
     let hash = 0x811c9dc5;
     const identity = `${gif.key}\0${gif.url}`;
@@ -151,9 +199,12 @@ export function allocateExportFilename(
     const stem = `${getSafeFilenamePart(title)}_${getStableExportIdentity(gif)}`;
     let filename = `${stem}.${extension}`;
     let suffix = 2;
-    while ([...reservedNames].some(reserved =>
-        normalizeGifVaultFilename(reserved) === normalizeGifVaultFilename(filename)
-    )) {
+    while (
+        [...reservedNames].some(
+            reserved =>
+                normalizeGifVaultFilename(reserved) === normalizeGifVaultFilename(filename),
+        )
+    ) {
         filename = `${stem}_${suffix}.${extension}`;
         suffix++;
     }
@@ -161,17 +212,39 @@ export function allocateExportFilename(
     return filename;
 }
 
+
+
 function findExistingExportEntry(
     gif: FavoriteGif,
     index: Awaited<ReturnType<typeof readExistingGifExportIndex>>,
+    existingFilenames: ReadonlySet<string>,
 ) {
     const byKey = index.byKey.get(gif.key);
     const identityUrl = normalizeGifFavoriteKey(gif.url);
     const byUrl = identityUrl ? index.byUrl.get(identityUrl) : undefined;
-    if (byKey && byUrl && byKey.filename !== byUrl.filename)
+
+    if (byKey && existingFilenames.has(byKey.filename))
+        return byKey;
+
+    if (byUrl && existingFilenames.has(byUrl.filename))
+        return byUrl;
+
+    const identity = getStableExportIdentity(gif);
+    const pattern = new RegExp(
+        `_${identity}(?:_\\d+)?\\.(?:gif|webp)$`,
+        "i",
+    );
+
+    const matches = [...existingFilenames].filter(filename =>
+        pattern.test(filename),
+    );
+
+    if (matches.length !== 1)
         return undefined;
-    return byKey ?? byUrl;
+
+    return { filename: matches[0] };
 }
+
 
 async function validateReusableExportEntry(
     gif: FavoriteGif,
@@ -189,13 +262,18 @@ async function validateReusableExportEntry(
         } catch {
             return undefined;
         }
+
         if (actualHash.toLocaleLowerCase() !== entry.sha256.toLocaleLowerCase())
             return undefined;
+
         return { size, sha256: entry.sha256 };
     } else {
         let bytes: Uint8Array;
         try {
-            bytes = await adapter.readBytes(entry.filename, MAX_LEGACY_EXPORT_REUSE_BYTES);
+            bytes = await adapter.readBytes(
+                entry.filename,
+                MAX_LEGACY_EXPORT_REUSE_BYTES,
+            );
             validateGifBytes(bytes);
             const actualHash = await adapter.sha256(entry.filename);
             return { size, sha256: actualHash };
@@ -204,6 +282,7 @@ async function validateReusableExportEntry(
         }
     }
 }
+
 
 export async function processGifExportItem(
     gif: FavoriteGif,
@@ -216,15 +295,177 @@ export async function processGifExportItem(
     claimedFilenames: Map<string, string>,
     signal: AbortSignal,
     stageMedia: (filename: string, bytes: Uint8Array, blob: Blob) => Promise<void>,
+    compression?: ExportCompression,
 ) {
-    const existingEntry = findExistingExportEntry(gif, existingIndex);
+    const existingEntry = findExistingExportEntry(
+        gif,
+        existingIndex,
+        reservedNames,
+    );
+
     if (existingEntry) {
         const existingKey = normalizeGifVaultFilename(existingEntry.filename);
         const claimedBy = claimedFilenames.get(existingKey);
+
         if (!claimedBy || claimedBy === gif.key) {
-            const reusable = await validateReusableExportEntry(gif, existingEntry, adapter);
+            if (
+                compression?.recompressExistingBackups &&
+                (existingEntry.mediaFormat === "gif" ||
+                    existingEntry.filename.toLowerCase().endsWith(".gif"))
+            ) {
+                let existingBytes: Uint8Array | undefined;
+
+                try {
+                    existingBytes = await adapter.readBytes(
+                        existingEntry.filename,
+                        MAX_LEGACY_EXPORT_REUSE_BYTES,
+                    );
+
+                    if (validateGifBytes(existingBytes) !== "gif")
+                        existingBytes = undefined;
+                } catch {
+                    existingBytes = undefined;
+                }
+
+                if (existingBytes) {
+                    const existingBlob = new Blob(
+                        [Uint8Array.from(existingBytes).buffer],
+                        { type: "image/gif" },
+                    );
+
+                    const existingProfile =
+                        await compression.compressor.getCompressionProfile(
+                            compression.allowFpsReduction,
+                            "gif",
+                        );
+
+                    let recompression: MediaCompressionResult;
+
+                    try {
+                        recompression = await compression.compressor.compress(
+                            existingBlob,
+                            "gif",
+                            compression.targetBytes,
+                            {
+                                allowFpsReduction: compression.allowFpsReduction,
+                            },
+                        );
+                    } catch (error) {
+                        if (signal.aborted)
+                            throw new DOMException(
+                                "The export was cancelled.",
+                                "AbortError",
+                            );
+
+                        recompression = {
+                            status: "unchanged",
+                            reason: error instanceof Error
+                                ? error.message
+                                : "The existing GIF could not be recompressed.",
+                        };
+                    }
+
+                    if (
+                        recompression.status === "compressed" &&
+                        recompression.bytes &&
+                        recompression.extension === "gif" &&
+                        recompression.bytes.byteLength < existingBytes.byteLength &&
+                        recompression.bytes.byteLength <= compression.targetBytes
+                    ) {
+                        try {
+                            if (validateGifBytes(recompression.bytes) !== "gif")
+                                throw new Error(
+                                    "The recompressed GIF format is invalid.",
+                                );
+
+                            await stageMedia(
+                                existingEntry.filename,
+                                recompression.bytes,
+                                new Blob(
+                                    [Uint8Array.from(recompression.bytes).buffer],
+                                    { type: "image/gif" },
+                                ),
+                            );
+
+                            const sha256 = await computeSha256(recompression.bytes);
+
+                            claimedFilenames.set(existingKey, gif.key);
+
+                            return {
+                                file: {
+                                    index: index + 1,
+                                    filename: existingEntry.filename,
+                                    key: gif.key,
+                                    title,
+                                    folders: library.assignments[gif.key] ?? [],
+                                    size: recompression.bytes.byteLength,
+                                    sha256,
+                                    mediaFormat: "gif",
+                                    width: recompression.width,
+                                    height: recompression.height,
+                                    compressionTargetBytes: compression.targetBytes,
+                                    compressionProfile:
+                                        recompression.profile ?? existingProfile,
+                                    compressionApplied: true,
+                                    compressionOriginalSize: existingBytes.byteLength,
+                                },
+                                compression: {
+                                    compressed: true,
+                                    savedBytes:
+                                        existingBytes.byteLength -
+                                        recompression.bytes.byteLength,
+                                },
+                                replacementFilename: existingEntry.filename,
+                            };
+                        } catch (error) {
+                            if (signal.aborted)
+                                throw new DOMException(
+                                    "The export was cancelled.",
+                                    "AbortError",
+                                );
+                        }
+                    }
+
+                    claimedFilenames.set(existingKey, gif.key);
+
+                    const size = existingBytes.byteLength;
+                    const sha256 = await computeSha256(existingBytes);
+
+                    return {
+                        file: {
+                            index: index + 1,
+                            filename: existingEntry.filename,
+                            key: gif.key,
+                            title,
+                            folders: library.assignments[gif.key] ?? [],
+                            size,
+                            sha256,
+                            mediaFormat: "gif",
+                            width: existingEntry.width,
+                            height: existingEntry.height,
+                            compressionTargetBytes: compression.targetBytes,
+                            compressionProfile:
+                                recompression.profile ?? existingProfile,
+                            compressionApplied: false,
+                            compressionOriginalSize: size,
+                        },
+                        compression: {
+                            compressed: false,
+                            savedBytes: 0,
+                        },
+                    };
+                }
+            }
+
+            const reusable = await validateReusableExportEntry(
+                gif,
+                existingEntry,
+                adapter,
+            );
+
             if (reusable) {
                 claimedFilenames.set(existingKey, gif.key);
+
                 return {
                     file: {
                         index: index + 1,
@@ -234,45 +475,193 @@ export async function processGifExportItem(
                         folders: library.assignments[gif.key] ?? [],
                         size: reusable.size,
                         sha256: reusable.sha256,
+                        mediaFormat:
+                            existingEntry.mediaFormat ??
+                            existingEntry.filename.split(".").pop()?.toLowerCase(),
+                        width: existingEntry.width,
+                        height: existingEntry.height,
+                        compressionTargetBytes:
+                            existingEntry.compressionTargetBytes,
+                        compressionProfile:
+                            existingEntry.compressionProfile,
+                        compressionApplied:
+                            existingEntry.compressionApplied,
+                        compressionOriginalSize:
+                            existingEntry.compressionOriginalSize,
                     },
+                    compression: compression
+                        ? {
+                            compressed:
+                                existingEntry.compressionApplied === true,
+                            savedBytes: Math.max(
+                                0,
+                                (existingEntry.compressionOriginalSize ??
+                                    reusable.size) -
+                                reusable.size,
+                            ),
+                        }
+                        : undefined,
                 };
             }
         }
     }
 
-    let media: Awaited<ReturnType<typeof resolveValidatedGifMedia>>;
+    let blob: Blob;
+    let bytes: Uint8Array<ArrayBufferLike>;
+    let extension: string;
+
     try {
-        media = await resolveValidatedGifMedia(gif, signal);
+        const resolved = await resolveValidatedGifMedia(
+            gif,
+            signal,
+            !compression,
+        );
+
+        if (!compression && !resolved.bytes)
+            throw new Error("The downloaded media bytes were not included.");
+
+        blob = resolved.blob;
+        bytes = resolved.bytes ?? new Uint8Array();
+        extension = resolved.extension;
     } catch (error) {
         if (signal.aborted)
             throw new DOMException("The export was cancelled.", "AbortError");
+
         return {
             failed: {
                 title: gif.title,
-                error: error instanceof Error ? error.message : "No downloadable URL",
+                error: error instanceof Error
+                    ? error.message
+                    : "No downloadable URL",
+                key: gif.key,
+                source: gif.url,
             },
         };
     }
-    const { blob, bytes, extension, url } = media;
+
+    const compressionProfile = compression
+        ? await compression.compressor.getCompressionProfile(
+            compression.allowFpsReduction,
+            extension,
+        )
+        : undefined;
+
+    let outputBlob = blob;
+    let outputBytes = bytes;
+    let outputExtension = extension;
+    let compressionResult: MediaCompressionResult | undefined;
+
+    if (compression) {
+        try {
+            compressionResult = await compression.compressor.compress(
+                blob,
+                extension,
+                compression.targetBytes,
+                {
+                    allowFpsReduction: compression.allowFpsReduction,
+                },
+            );
+        } catch (error) {
+            if (signal.aborted)
+                throw new DOMException("The export was cancelled.", "AbortError");
+
+            compressionResult = {
+                status: "unchanged",
+                reason: error instanceof Error
+                    ? error.message
+                    : "The compression Worker failed.",
+            };
+        }
+
+        throwIfGifOperationAborted(signal);
+
+        if (compressionResult.status === "compressed") {
+            let invalidReason: string | undefined;
+
+            if (
+                !compressionResult.bytes ||
+                !compressionResult.extension ||
+                compressionResult.bytes.byteLength >= blob.size ||
+                compressionResult.bytes.byteLength > compression.targetBytes
+            ) {
+                invalidReason =
+                    "The compression Worker returned output that failed size validation.";
+            } else {
+                try {
+                    const detectedExtension = validateGifBytes(
+                        compressionResult.bytes,
+                    );
+
+                    if (detectedExtension !== compressionResult.extension)
+                        invalidReason =
+                            "The compressed output format did not match its validated format.";
+                } catch (error) {
+                    invalidReason = error instanceof Error
+                        ? `Compressed output validation failed: ${error.message}`
+                        : "Compressed output validation failed.";
+                }
+            }
+
+            if (invalidReason) {
+                compressionResult = {
+                    status: "unchanged",
+                    reason: invalidReason,
+                };
+            } else {
+                outputBytes = compressionResult.bytes!;
+                outputExtension = compressionResult.extension!;
+
+                outputBlob = new Blob(
+                    [Uint8Array.from(outputBytes).buffer],
+                    {
+                        type: outputExtension === "gif"
+                            ? "image/gif"
+                            : "image/webp",
+                    },
+                );
+            }
+        }
+
+        if (compressionResult.status !== "compressed") {
+            outputBytes = new Uint8Array(await blob.arrayBuffer());
+
+            if (outputBytes.byteLength !== blob.size)
+                throw new Error(
+                    "The original media changed size while being read for export.",
+                );
+        }
+    }
+
+    if (signal.aborted)
+        throw new DOMException("The export was cancelled.", "AbortError");
+
     const filename = allocateExportFilename(
         gif,
         title,
-        getGifExtension(blob.type, url, gif.format, extension),
+        outputExtension,
         reservedNames,
     );
-    const sha256 = await computeSha256(bytes);
+
+    const sha256 = await computeSha256(outputBytes);
+
     try {
-        await stageMedia(filename, bytes, blob);
+        await stageMedia(filename, outputBytes, outputBlob);
     } catch (error) {
         if (signal.aborted)
             throw new DOMException("The export was cancelled.", "AbortError");
+
         return {
             failed: {
                 title: gif.title,
-                error: error instanceof Error ? error.message : "Could not stage the exported file",
+                error: error instanceof Error
+                    ? error.message
+                    : "Could not stage the exported file",
+                key: gif.key,
+                source: gif.url,
             },
         };
     }
+
     return {
         file: {
             index: index + 1,
@@ -280,17 +669,55 @@ export async function processGifExportItem(
             key: gif.key,
             title,
             folders: library.assignments[gif.key] ?? [],
-            size: bytes.byteLength,
+            size: outputBytes.byteLength,
             sha256,
+            mediaFormat: outputExtension,
+            width:
+                compressionResult?.status === "compressed"
+                    ? compressionResult.width
+                    : undefined,
+            height:
+                compressionResult?.status === "compressed"
+                    ? compressionResult.height
+                    : undefined,
+            compressionTargetBytes: compression?.targetBytes,
+            compressionProfile:
+                compressionResult?.profile ?? compressionProfile,
+            compressionApplied: compression
+                ? compressionResult?.status === "compressed"
+                : undefined,
+            compressionOriginalSize: compression ? blob.size : undefined,
         },
+        compression: compression
+            ? {
+                compressed:
+                    compressionResult?.status === "compressed",
+                savedBytes:
+                    compressionResult?.status === "compressed"
+                        ? blob.size - outputBytes.byteLength
+                        : 0,
+            }
+            : undefined,
     };
 }
 
-export async function validateDownloadedMedia(blob: Blob, _url: string, _format: number) {
-    if (!blob.size)
-        throw new Error("The downloaded media is empty.");
+
+export async function validateDownloadedMedia(
+    blob: Blob,
+    _url: string,
+    _format: number,
+    includeBytes = true,
+) {
+    if (!blob.size) throw new Error("The downloaded media is empty.");
+
+    if (!includeBytes) {
+        const header = new Uint8Array(await blob.slice(0, 32).arrayBuffer());
+        return { extension: validateGifBytes(header) };
+    }
 
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (bytes.byteLength !== blob.size)
+        throw new Error("The downloaded media changed size while it was being read.");
     const extension = validateGifBytes(bytes);
     return { bytes, extension };
 }
@@ -315,16 +742,18 @@ async function writeDirectoryFile(
 export async function resolveValidatedGifMedia(
     gif: FavoriteGif,
     signal: AbortSignal,
+    includeBytes = true,
+    candidateUrls?: string[],
 ) {
     let lastError: unknown;
-    for (const candidate of await getGifUrlCandidates(gif)) {
+    const candidates = candidateUrls ?? (await getGifUrlCandidates(gif));
+    for (const candidate of candidates) {
         throwIfGifOperationAborted(signal);
         let response: Response;
         try {
             response = await fetchGifWithRetry(candidate, signal, 60_000);
         } catch (error) {
-            if (signal.aborted)
-                throw new DOMException("The export was cancelled.", "AbortError");
+            if (signal.aborted) throw new DOMException("The export was cancelled.", "AbortError");
             lastError = error;
             continue;
         }
@@ -335,7 +764,12 @@ export async function resolveValidatedGifMedia(
         }
         try {
             const blob = await readResponseBlobWithGifTimeout(response, signal);
-            const validated = await validateDownloadedMedia(blob, candidate, gif.format);
+            const validated = await validateDownloadedMedia(
+                blob,
+                candidate,
+                gif.format,
+                includeBytes,
+            );
             return {
                 blob,
                 bytes: validated.bytes,
@@ -344,8 +778,7 @@ export async function resolveValidatedGifMedia(
             };
         } catch (error) {
             await cancelGifResponseBody(response);
-            if (signal.aborted)
-                throw new DOMException("The export was cancelled.", "AbortError");
+            if (signal.aborted) throw new DOMException("The export was cancelled.", "AbortError");
             lastError = error;
         }
     }
@@ -357,6 +790,7 @@ export async function exportFavoriteGifsToNativeFolder(
     signal: AbortSignal,
     onProgress: (progress: GifFolderExportProgress) => void,
     accountId = getCurrentGifVaultAccountId(),
+    options: GifFolderExportOptions = {},
 ) {
     if (!Native) throw new Error("Native folder export is unavailable.");
     if (!accountId)
@@ -370,8 +804,7 @@ export async function exportFavoriteGifsToNativeFolder(
     );
     if (!isGifVaultAccountCurrent(accountId))
         throw new DOMException("The Discord account changed.", "AbortError");
-    if (signal.aborted)
-        throw new DOMException("The export was cancelled.", "AbortError");
+    if (signal.aborted) throw new DOMException("The export was cancelled.", "AbortError");
     const gifsSnapshot = gifs.map(gif => ({ ...gif }));
     if (!gifs.length) throw new Error("No favorite GIFs are currently available to download.");
     const fileAdapter = createNativeExportFileReadAdapter(Native, folderPath);
@@ -387,10 +820,27 @@ export async function exportFavoriteGifsToNativeFolder(
         folders: string[];
         size?: number;
         sha256?: string;
+        mediaFormat?: string;
+        width?: number;
+        height?: number;
+        compressionTargetBytes?: number;
+        compressionProfile?: string;
+        compressionApplied?: boolean;
+        compressionOriginalSize?: number;
     }> = [];
-    const failed: Array<{ title: string; error: string; }> = [];
+    const failed: Array<{ title: string; error: string; key: string; source: string; }> = [];
+    const compression = createExportCompression(
+        options.compressionTargetBytes,
+        signal,
+        options.allowFpsReduction ?? false,
+        options.recompressExistingBackups ?? false,
+    );
     let stagingId: string | undefined;
     const stagedFilenames = new Set<string>();
+    const replacementFilenames = new Set<string>();
+    let compressed = 0;
+    let unchanged = 0;
+    let bytesSaved = 0;
     try {
         stagingId = await Native.beginStagedExport(folderPath);
         onProgress({ completed: 0, total: gifs.length, phase: "downloading" });
@@ -414,10 +864,25 @@ export async function exportFavoriteGifsToNativeFolder(
                     await Native!.stageBytes(folderPath, stagingId!, filename, bytes);
                     stagedFilenames.add(filename);
                 },
+                compression,
             );
             if (outcome.file) files.push(outcome.file);
             if (outcome.failed) failed.push(outcome.failed);
-            onProgress({ completed: index + 1, total: gifs.length, phase: "downloading" });
+            if (outcome.compression) {
+                if (outcome.compression.compressed) compressed++;
+                else unchanged++;
+                bytesSaved += outcome.compression.savedBytes;
+            }
+            if ("replacementFilename" in outcome && outcome.replacementFilename)
+                replacementFilenames.add(outcome.replacementFilename);
+            onProgress({
+                completed: index + 1,
+                total: gifs.length,
+                phase: "downloading",
+                compressed,
+                unchanged,
+                bytesSaved,
+            });
         }
 
         if (signal.aborted) throw new DOMException("The export was cancelled.", "AbortError");
@@ -427,15 +892,10 @@ export async function exportFavoriteGifsToNativeFolder(
             phase: "manifest",
             failed: failed.length,
         });
-        const manifestJson = serializeGifV2FolderManifest(
-            favoriteSnapshot,
-            library,
-            files,
-            {
-                exportedAt: new Date().toISOString(),
-                failed,
-            },
-        );
+        const manifestJson = serializeGifV2FolderManifest(favoriteSnapshot, library, files, {
+            exportedAt: new Date().toISOString(),
+            failed,
+        });
         if (stagedFilenames.size) {
             if (!isGifVaultAccountCurrent(accountId))
                 throw new DOMException("The Discord account changed.", "AbortError");
@@ -444,10 +904,16 @@ export async function exportFavoriteGifsToNativeFolder(
                 stagingId,
                 manifestJson,
                 [...stagedFilenames],
+                [...replacementFilenames],
             );
             return {
                 failedCount: failed.length,
                 cleanupWarning: commitResult.cleanupWarning,
+                deadLinks: failed.map(item => ({
+                    key: item.key,
+                    title: item.title,
+                    source: item.source,
+                })),
             };
         } else {
             if (!isGifVaultAccountCurrent(accountId))
@@ -461,12 +927,19 @@ export async function exportFavoriteGifsToNativeFolder(
             return {
                 failedCount: failed.length,
                 cleanupWarning: commitResult.cleanupWarning,
+                deadLinks: failed.map(item => ({
+                    key: item.key,
+                    title: item.title,
+                    source: item.source,
+                })),
             };
         }
     } catch (error) {
         if (stagingId)
             await Native.cleanupStagedExport(folderPath, stagingId).catch(() => undefined);
         throw error;
+    } finally {
+        compression?.compressor.dispose();
     }
 }
 
@@ -475,6 +948,7 @@ export async function exportFavoriteGifsToFolder(
     signal: AbortSignal,
     onProgress: (progress: GifFolderExportProgress) => void,
     accountId = getCurrentGifVaultAccountId(),
+    options: GifFolderExportOptions = {},
 ) {
     if (!accountId)
         throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
@@ -486,8 +960,7 @@ export async function exportFavoriteGifsToFolder(
     );
     if (!isGifVaultAccountCurrent(accountId))
         throw new DOMException("The Discord account changed.", "AbortError");
-    if (signal.aborted)
-        throw new DOMException("The export was cancelled.", "AbortError");
+    if (signal.aborted) throw new DOMException("The export was cancelled.", "AbortError");
     const gifsSnapshot = gifs.map(gif => ({ ...gif }));
     if (!gifs.length) throw new Error("No favorite GIFs are currently available to download.");
     const fileAdapter = createBrowserExportFileReadAdapter(directory);
@@ -503,12 +976,29 @@ export async function exportFavoriteGifsToFolder(
         folders: string[];
         size?: number;
         sha256?: string;
+        mediaFormat?: string;
+        width?: number;
+        height?: number;
+        compressionTargetBytes?: number;
+        compressionProfile?: string;
+        compressionApplied?: boolean;
+        compressionOriginalSize?: number;
     }> = [];
-    const failed: Array<{ title: string; error: string; }> = [];
+    const failed: Array<{ title: string; error: string; key: string; source: string; }> = [];
+    const compression = createExportCompression(
+        options.compressionTargetBytes,
+        signal,
+        options.allowFpsReduction ?? false,
+        options.recompressExistingBackups ?? false,
+    );
+    let compressed = 0;
+    let unchanged = 0;
+    let bytesSaved = 0;
     const stagingId = crypto.randomUUID();
     const stagingName = `.gif-vault-staging-${stagingId}`;
     const stagingDirectory = await directory.getDirectoryHandle(stagingName, { create: true });
     const stagedFilenames = new Set<string>();
+    const replacementFilenames = new Set<string>();
     try {
         onProgress({ completed: 0, total: gifs.length, phase: "downloading" });
 
@@ -531,10 +1021,25 @@ export async function exportFavoriteGifsToFolder(
                     await writeDirectoryFile(stagingDirectory, filename, blob);
                     stagedFilenames.add(filename);
                 },
+                compression,
             );
             if (outcome.file) files.push(outcome.file);
             if (outcome.failed) failed.push(outcome.failed);
-            onProgress({ completed: index + 1, total: gifs.length, phase: "downloading" });
+            if (outcome.compression) {
+                if (outcome.compression.compressed) compressed++;
+                else unchanged++;
+                bytesSaved += outcome.compression.savedBytes;
+            }
+            if ("replacementFilename" in outcome && outcome.replacementFilename)
+                replacementFilenames.add(outcome.replacementFilename);
+            onProgress({
+                completed: index + 1,
+                total: gifs.length,
+                phase: "downloading",
+                compressed,
+                unchanged,
+                bytesSaved,
+            });
         }
 
         if (signal.aborted) throw new DOMException("The export was cancelled.", "AbortError");
@@ -544,15 +1049,10 @@ export async function exportFavoriteGifsToFolder(
             phase: "manifest",
             failed: failed.length,
         });
-        const manifestJson = serializeGifV2FolderManifest(
-            favoriteSnapshot,
-            library,
-            files,
-            {
-                exportedAt: new Date().toISOString(),
-                failed,
-            },
-        );
+        const manifestJson = serializeGifV2FolderManifest(favoriteSnapshot, library, files, {
+            exportedAt: new Date().toISOString(),
+            failed,
+        });
         if (stagedFilenames.size) {
             if (!isGifVaultAccountCurrent(accountId))
                 throw new DOMException("The Discord account changed.", "AbortError");
@@ -562,8 +1062,17 @@ export async function exportFavoriteGifsToFolder(
                 stagingName,
                 [...stagedFilenames],
                 manifestJson,
+                [...replacementFilenames],
             );
-            return { failedCount: failed.length, cleanupWarning: result.cleanupWarning };
+            return {
+                failedCount: failed.length,
+                cleanupWarning: result.cleanupWarning,
+                deadLinks: failed.map(item => ({
+                    key: item.key,
+                    title: item.title,
+                    source: item.source,
+                })),
+            };
         } else {
             if (!isGifVaultAccountCurrent(accountId))
                 throw new DOMException("The Discord account changed.", "AbortError");
@@ -573,12 +1082,23 @@ export async function exportFavoriteGifsToFolder(
                 stagingName,
                 [],
                 manifestJson,
+                [],
             );
-            return { failedCount: failed.length, cleanupWarning: result.cleanupWarning };
+            return {
+                failedCount: failed.length,
+                cleanupWarning: result.cleanupWarning,
+                deadLinks: failed.map(item => ({
+                    key: item.key,
+                    title: item.title,
+                    source: item.source,
+                })),
+            };
         }
     } catch (error) {
         await directory.removeEntry(stagingName, { recursive: true }).catch(() => undefined);
         throw error;
+    } finally {
+        compression?.compressor.dispose();
     }
 }
 
@@ -593,8 +1113,7 @@ export async function importGifVaultBackupData(
     if (signal?.aborted)
         throw new DOMException("The GIF Vault import was cancelled.", "AbortError");
     const parsedBackup = parseGifJsonBackup(backup);
-    if (!parsedBackup)
-        throw new Error("This is not a supported GIF Vault backup.");
+    if (!parsedBackup) throw new Error("This is not a supported GIF Vault backup.");
 
     const library = readLibraryData(parsedBackup.library);
     const importedFavorites = readBackupFavorites(parsedBackup.favoriteGifs);
@@ -610,14 +1129,13 @@ export async function importGifVaultBackupData(
                 sourceIdentity:
                     normalizeGifFavoriteKey(replacement.sourceIdentity) ??
                     replacement.sourceIdentity,
+                requireSourceKeyMatch: replacement.requireSourceKeyMatch === true,
             };
             const prior = normalizedVerifiedReplacementMap.get(normalizedUrl);
             if (
                 prior &&
-                (
-                    prior.nativeKey !== normalized.nativeKey ||
-                    prior.sourceIdentity !== normalized.sourceIdentity
-                )
+                (prior.nativeKey !== normalized.nativeKey ||
+                    prior.sourceIdentity !== normalized.sourceIdentity)
             ) {
                 normalizedVerifiedReplacementMap.delete(normalizedUrl);
                 ambiguousVerifiedReplacementKeys.add(normalizedUrl);
@@ -716,99 +1234,106 @@ export async function importGifVaultBackupData(
                     }
                     const verifiedReplacement = normalizedVerifiedReplacementMap?.get(key);
                     if (verifiedReplacement) {
-                        const actualKey =
-                            Object.hasOwn(gifs, verifiedReplacement.nativeKey)
-                                ? verifiedReplacement.nativeKey
-                                : undefined;
-                        if (actualKey && isRecord(gifs[actualKey])) {
+                        const actualKey = Object.hasOwn(gifs, verifiedReplacement.nativeKey)
+                            ? verifiedReplacement.nativeKey
+                            : undefined;
+                        if (!actualKey || !isRecord(gifs[actualKey]))
+                            throw new Error(
+                                "The verified GIF replacement target no longer exists.",
+                            );
+                        {
                             const existing = gifs[actualKey];
-                            if (url) {
-                                const src = httpUrl(favorite.src) ?? url;
-                                existing.url = url;
-                                existing.src = src;
-                                existing.downloadUrl = src;
-                            }
-                            if (
-                                typeof favorite.format === "number" &&
-                                existing.format === undefined
-                            ) {
-                                existing.format = favorite.format;
-                            }
-                            if (
-                                typeof favorite.width === "number" &&
-                                existing.width === undefined
-                            ) {
-                                existing.width = favorite.width;
-                            }
-                            if (
-                                typeof favorite.height === "number" &&
-                                existing.height === undefined
-                            ) {
-                                existing.height = favorite.height;
-                            }
                             const sourceKeys = Object.keys(gifs).filter(nativeKey => {
                                 if (!isRecord(gifs[nativeKey])) return false;
                                 const nativeFavorite = gifs[nativeKey];
                                 if (
                                     (normalizeGifFavoriteKey(nativeKey) ?? nativeKey) ===
                                     verifiedReplacement.sourceIdentity
-                                ) return true;
-                                return [nativeFavorite.url, nativeFavorite.src, nativeFavorite.downloadUrl]
-                                    .some(source => normalizeGifFavoriteKey(source) ===
-                                        verifiedReplacement.sourceIdentity);
+                                )
+                                    return true;
+                                return [
+                                    nativeFavorite.url,
+                                    nativeFavorite.src,
+                                    nativeFavorite.downloadUrl,
+                                ].some(
+                                    source =>
+                                        normalizeGifFavoriteKey(source) ===
+                                        verifiedReplacement.sourceIdentity,
+                                );
                             });
-                            if (sourceKeys.length === 1) {
-                                const [sourceKey] = sourceKeys;
-                                const sourceFavorite = gifs[sourceKey];
-                                const sourceUrl = isRecord(sourceFavorite)
-                                    ? getFavoriteIdentityUrl(sourceKey, sourceFavorite)
-                                    : undefined;
-                                if (sourceKey === actualKey) {
-                                    const replacementKey = httpUrl(key) ?? url;
-                                    if (replacementKey && replacementKey !== sourceKey) {
-                                        if (Object.hasOwn(gifs, replacementKey)) {
-                                            nextImportedKeyOutcomes.set(key, "existing");
-                                            existingCount++;
-                                            nextImportedKeyRemap.set(key, actualKey);
-                                            continue;
-                                        }
-                                        delete gifs[sourceKey];
-                                        gifs[replacementKey] = existing;
-                                        nextImportedSourceKeyRemap.set(sourceKey, replacementKey);
-                                        if (sourceUrl) {
-                                            existingUrlKeys.delete(sourceUrl);
-                                            existingUrls.delete(sourceUrl);
-                                        }
-                                        existingUrlKeys.set(url ?? replacementKey, replacementKey);
-                                        existingUrls.add(url ?? replacementKey);
-                                        nextImportedKeyRemap.set(key, replacementKey);
-                                        nextImportedKeyOutcomes.set(key, "repaired");
-                                        merged++;
-                                        continue;
-                                    }
-                                }
-                                if (sourceKey !== actualKey) {
+                            if (
+                                !url ||
+                                sourceKeys.length !== 1 ||
+                                (verifiedReplacement.requireSourceKeyMatch &&
+                                    sourceKeys[0] !== actualKey)
+                            ) {
+                                nextImportedKeyOutcomes.set(key, "existing");
+                                existingCount++;
+                                nextImportedKeyRemap.set(key, actualKey);
+                                continue;
+                            }
+                            const [sourceKey] = sourceKeys;
+                            const sourceFavorite = gifs[sourceKey];
+                            const sourceUrl = isRecord(sourceFavorite)
+                                ? getFavoriteIdentityUrl(sourceKey, sourceFavorite)
+                                : undefined;
+                            const replacementKey = httpUrl(key) ?? url;
+                            if (
+                                sourceKey === actualKey &&
+                                replacementKey !== sourceKey &&
+                                Object.hasOwn(gifs, replacementKey)
+                            ) {
+                                nextImportedKeyOutcomes.set(key, "existing");
+                                existingCount++;
+                                nextImportedKeyRemap.set(key, actualKey);
+                                continue;
+                            }
+
+                            const src = httpUrl(favorite.src) ?? url;
+                            existing.url = url;
+                            existing.src = src;
+                            existing.downloadUrl = src;
+                            if (typeof favorite.format === "number")
+                                existing.format = favorite.format;
+                            if (typeof favorite.width === "number") existing.width = favorite.width;
+                            if (typeof favorite.height === "number")
+                                existing.height = favorite.height;
+
+                            if (sourceKey === actualKey) {
+                                if (replacementKey !== sourceKey) {
                                     delete gifs[sourceKey];
-                                    nextImportedSourceKeyRemap.set(sourceKey, actualKey);
-                                    if (sourceUrl && existingUrlKeys.get(sourceUrl) === sourceKey) {
-                                        const nextExistingKey = Object.entries(gifs).find(
-                                            ([nativeKey, value]) =>
-                                                isRecord(value) &&
-                                                getFavoriteIdentityUrl(nativeKey, value) === sourceUrl,
-                                        )?.[0];
-                                        if (nextExistingKey) {
-                                            existingUrlKeys.set(sourceUrl, nextExistingKey);
-                                        } else {
-                                            existingUrlKeys.delete(sourceUrl);
-                                            existingUrls.delete(sourceUrl);
-                                        }
+                                    gifs[replacementKey] = existing;
+                                    nextImportedSourceKeyRemap.set(sourceKey, replacementKey);
+                                    if (sourceUrl) {
+                                        existingUrlKeys.delete(sourceUrl);
+                                        existingUrls.delete(sourceUrl);
                                     }
+                                    existingUrlKeys.set(url, replacementKey);
+                                    existingUrls.add(url);
+                                    nextImportedKeyRemap.set(key, replacementKey);
                                     nextImportedKeyOutcomes.set(key, "repaired");
                                     merged++;
-                                } else {
-                                    nextImportedKeyOutcomes.set(key, "existing");
-                                    existingCount++;
+                                    continue;
                                 }
+                            }
+                            if (sourceKey !== actualKey) {
+                                delete gifs[sourceKey];
+                                nextImportedSourceKeyRemap.set(sourceKey, actualKey);
+                                if (sourceUrl && existingUrlKeys.get(sourceUrl) === sourceKey) {
+                                    const nextExistingKey = Object.entries(gifs).find(
+                                        ([nativeKey, value]) =>
+                                            isRecord(value) &&
+                                            getFavoriteIdentityUrl(nativeKey, value) === sourceUrl,
+                                    )?.[0];
+                                    if (nextExistingKey) {
+                                        existingUrlKeys.set(sourceUrl, nextExistingKey);
+                                    } else {
+                                        existingUrlKeys.delete(sourceUrl);
+                                        existingUrls.delete(sourceUrl);
+                                    }
+                                }
+                                nextImportedKeyOutcomes.set(key, "repaired");
+                                merged++;
                             } else {
                                 nextImportedKeyOutcomes.set(key, "existing");
                                 existingCount++;
@@ -887,11 +1412,6 @@ export async function importGifVaultBackup(
     accountId = getCurrentGifVaultAccountId(),
     signal?: AbortSignal,
 ) {
-    if (file.size > 5 * 1024 * 1024)
-        throw new Error("The GIF Vault backup is too large.");
-    return importGifVaultBackupData(
-        JSON.parse(await file.text()) as unknown,
-        accountId,
-        signal,
-    );
+    if (file.size > 5 * 1024 * 1024) throw new Error("The GIF Vault backup is too large.");
+    return importGifVaultBackupData(JSON.parse(await file.text()) as unknown, accountId, signal);
 }

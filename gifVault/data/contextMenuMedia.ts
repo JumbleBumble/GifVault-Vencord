@@ -38,6 +38,8 @@ interface ContextMediaItem {
     type?: string;
     contentType?: string;
     originalContentType?: string;
+    proxyURL?: string;
+    proxyUrl?: string;
     width?: number;
     height?: number;
 }
@@ -58,6 +60,7 @@ export interface GifVaultContextMenuMediaProps {
 
 export interface ResolvedGifVaultContextMedia {
     url: string;
+    previewUrl?: string;
     contentType?: string;
     width?: number;
     height?: number;
@@ -66,6 +69,7 @@ export interface ResolvedGifVaultContextMedia {
 interface CandidateMetadata {
     contentType?: string;
     originalContentType?: string;
+    previewUrl?: string;
     width?: number;
     height?: number;
 }
@@ -140,6 +144,18 @@ function getUrlKind(value: string): MediaKind | undefined {
     }
 }
 
+function getMatchingPreviewUrl(value: string | undefined, kind: MediaKind) {
+    if (!value || !validHttpUrl(value) || getUrlKind(value) !== kind) return;
+    if (kind === "video") {
+        try {
+            if (new URL(value).searchParams.get("format")?.toLowerCase() === "webp") return;
+        } catch {
+            return;
+        }
+    }
+    return value;
+}
+
 function getExpectedKind(value: string | undefined): MediaKind | undefined {
     switch (value?.toUpperCase()) {
         case "VIDEO":
@@ -179,6 +195,7 @@ function makeCandidate(
 
     return {
         url: value,
+        previewUrl: getMatchingPreviewUrl(metadata.previewUrl, kind),
         contentType,
         width: metadata.width,
         height: metadata.height,
@@ -323,6 +340,7 @@ function findMessageMedia(
             attachment.url,
             {
                 contentType: attachment.content_type,
+                previewUrl: attachment.proxy_url,
                 width: attachment.width,
                 height: attachment.height,
             },
@@ -342,6 +360,7 @@ function findMessageMedia(
         for (const item of media) {
             const metadata = {
                 contentType: item.contentType,
+                previewUrl: item.proxyURL,
                 width: item.width,
                 height: item.height,
             };
@@ -396,6 +415,7 @@ function findMessageMedia(
 function toResolvedMedia(candidate: MediaCandidate): ResolvedGifVaultContextMedia {
     return {
         url: candidate.url,
+        ...(candidate.previewUrl ? { previewUrl: candidate.previewUrl } : {}),
         contentType: candidate.contentType,
         width: candidate.width,
         height: candidate.height,
@@ -419,8 +439,12 @@ export function resolveGifVaultContextMedia(
                 ? toResolvedMedia(matched.candidate)
                 : undefined;
 
+        const mediaMetadata: CandidateMetadata = {
+            ...mediaItem,
+            previewUrl: mediaItem.proxyURL ?? mediaItem.proxyUrl,
+        };
         for (const url of [mediaItem.original, mediaItem.url, mediaItem.src]) {
-            const candidate = makeCandidate(url, mediaItem, expectedKind, embeds);
+            const candidate = makeCandidate(url, mediaMetadata, expectedKind, embeds);
             if (candidate) return toResolvedMedia(candidate);
         }
 
