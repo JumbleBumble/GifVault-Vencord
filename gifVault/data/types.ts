@@ -6,6 +6,7 @@
 
 export const DATA_KEY = "GifVault_library";
 export const RESTORE_CHANNEL_KEY = "GifVault_restoreChannelId";
+export const PREVIEW_MIGRATION_KEY = "GifVault_previewMigrationComplete";
 export const SORT_KEY = "GifVault_sortOrder";
 export const UNFILED = "Unfiled";
 export const ALL = "All";
@@ -149,6 +150,24 @@ export interface GifFavoriteCompressionProgress {
     skipped?: number;
     failed?: number;
     bytesSaved?: number;
+    currentTitle?: string;
+}
+
+export interface GifFavoritePreviewMigrationProgress {
+    completed: number;
+    total: number;
+    phase:
+        | "configuring"
+        | "preparing"
+        | "downloading"
+        | "uploading"
+        | "replacing"
+        | "complete"
+        | "cancelled"
+        | "error";
+    migrated: number;
+    failed: number;
+    skipped: number;
     currentTitle?: string;
 }
 

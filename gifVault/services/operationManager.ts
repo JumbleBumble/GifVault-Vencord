@@ -6,13 +6,20 @@
 
 import {
     GifFavoriteCompressionProgress,
+    GifFavoritePreviewMigrationProgress,
     GifFolderExportProgress,
     GifFolderRestoreProgress,
     GifVaultFfmpegSetupProgress,
 } from "../data/types";
 import { getCurrentGifVaultAccountId, isGifVaultAccountCurrent } from "./accountStorage";
 
-export type GifVaultOperationKind = "export" | "import" | "restore" | "compress" | "ffmpegSetup";
+export type GifVaultOperationKind =
+    | "export"
+    | "import"
+    | "restore"
+    | "compress"
+    | "previewMigration"
+    | "ffmpegSetup";
 
 export interface GifVaultOperationState {
     id: number;
@@ -24,6 +31,7 @@ export interface GifVaultOperationState {
     exportProgress?: GifFolderExportProgress;
     restoreProgress?: GifFolderRestoreProgress;
     compressionProgress?: GifFavoriteCompressionProgress;
+    previewMigrationProgress?: GifFavoritePreviewMigrationProgress;
     ffmpegSetupProgress?: GifVaultFfmpegSetupProgress;
 }
 
@@ -34,6 +42,7 @@ export type GifVaultOperationProgressSnapshot = Pick<
     | "exportProgress"
     | "restoreProgress"
     | "compressionProgress"
+    | "previewMigrationProgress"
     | "ffmpegSetupProgress"
 >;
 
@@ -53,6 +62,7 @@ function getProgressSnapshot(
         exportProgress: operation.exportProgress,
         restoreProgress: operation.restoreProgress,
         compressionProgress: operation.compressionProgress,
+        previewMigrationProgress: operation.previewMigrationProgress,
         ffmpegSetupProgress: operation.ffmpegSetupProgress,
     };
 }
@@ -107,6 +117,7 @@ export function updateGifVaultOperation(
         | { exportProgress: GifFolderExportProgress }
         | { restoreProgress: GifFolderRestoreProgress }
         | { compressionProgress: GifFavoriteCompressionProgress }
+        | { previewMigrationProgress: GifFavoritePreviewMigrationProgress }
         | { ffmpegSetupProgress: GifVaultFfmpegSetupProgress },
 ) {
     if (!activeOperation || activeOperation.id !== id) return;
@@ -115,6 +126,8 @@ export function updateGifVaultOperation(
         activeOperation.restoreProgress = progress.restoreProgress;
     else if ("compressionProgress" in progress)
         activeOperation.compressionProgress = progress.compressionProgress;
+    else if ("previewMigrationProgress" in progress)
+        activeOperation.previewMigrationProgress = progress.previewMigrationProgress;
     else activeOperation.ffmpegSetupProgress = progress.ffmpegSetupProgress;
     latestProgressSnapshot = getProgressSnapshot(activeOperation);
     publish();

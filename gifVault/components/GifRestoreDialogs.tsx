@@ -679,6 +679,122 @@ export function askForGifDownloadConfiguration(
     });
 }
 
+const GifFavoritePreviewMigrationModal = ErrorBoundary.wrap(
+    ({
+        modalProps,
+        initialChannelId,
+        candidateCount,
+        onProceed,
+        onCancel,
+    }: {
+        modalProps: RenderModalProps;
+        initialChannelId: string;
+        candidateCount: number;
+        onProceed: (channelId: string) => void;
+        onCancel: () => void;
+    }) => {
+        const [channelId, setChannelId] = useState(initialChannelId);
+        const trimmedChannelId = channelId.trim();
+        const validChannelId = /^\d{17,20}$/.test(trimmedChannelId);
+        const channel = validChannelId ? ChannelStore.getChannel(trimmedChannelId) : undefined;
+        const destinationError = validChannelId
+            ? getGifRestoreDestinationError(trimmedChannelId)
+            : undefined;
+
+        return (
+            <Modal
+                {...modalProps}
+                title="Migrate external GIF Vault previews"
+                actions={[
+                    {
+                        text: "Cancel",
+                        variant: "secondary",
+                        onClick: onCancel,
+                    },
+                    {
+                        text: `Confirm and upload ${candidateCount}`,
+                        variant: "primary",
+                        onClick: () => onProceed(trimmedChannelId),
+                        disabled: candidateCount === 0 || !channel || !!destinationError,
+                    },
+                ]}
+            >
+                <div className="vc-gif-vault-backupSettings">
+                    <Paragraph>
+                        GIF Vault will download and upload {candidateCount} favorite
+                        {candidateCount === 1 ? "" : "s"} whose current preview URL is not hosted by
+                        Discord, then replace each favorite with its uploaded Discord attachment.
+                    </Paragraph>
+                    <Paragraph>
+                        This creates real Discord messages visible to people with access to the
+                        destination. Back up your favorites first if you need to preserve original
+                        URLs, and only migrate media you are allowed to re-upload. Failed items can
+                        be retried; the one-time button disappears only when all eligible previews
+                        have migrated.
+                    </Paragraph>
+                    <Paragraph>
+                        Use an empty private channel or DM. <code>/uploadgifshere</code> sets the
+                        default destination.
+                    </Paragraph>
+                    <TextInput
+                        value={channelId}
+                        onChange={setChannelId}
+                        placeholder="Discord upload channel ID"
+                        aria-label="Discord upload channel ID for preview migration"
+                    />
+                    {channel && destinationError && <Paragraph>{destinationError}</Paragraph>}
+                    {validChannelId && !channel && (
+                        <Paragraph>
+                            This channel was not found. Check the ID and make sure Discord can
+                            access it.
+                        </Paragraph>
+                    )}
+                </div>
+            </Modal>
+        );
+    },
+    { noop: false },
+);
+
+export function askForGifFavoritePreviewMigration(
+    initialChannelId: string,
+    candidateCount: number,
+    accountId?: string,
+) {
+    return new Promise<string | undefined>((resolve) => {
+        let settled = false;
+        const modalKey = `GifVault-preview-migration-${accountId ?? "unknown"}-${Date.now()}`;
+        const settle = (channelId: string | undefined) => {
+            if (settled) return;
+            settled = true;
+            ownedGifVaultDialogs.delete(modalKey);
+            resolve(channelId);
+        };
+        registerGifVaultDialog(modalKey, accountId);
+        openModal(
+            modalProps => (
+                <GifFavoritePreviewMigrationModal
+                    modalProps={modalProps}
+                    initialChannelId={initialChannelId}
+                    candidateCount={candidateCount}
+                    onProceed={channelId => {
+                        settle(channelId);
+                        modalProps.onClose();
+                    }}
+                    onCancel={() => {
+                        modalProps.onClose();
+                        settle(undefined);
+                    }}
+                />
+            ),
+            {
+                modalKey,
+                onCloseCallback: () => settle(undefined),
+            },
+        );
+    });
+}
+
 export function askForGifFavoriteCompression(
     preflight: GifFavoriteCompressionPreflight,
     initialTargetMb: number,

@@ -25,6 +25,7 @@ import {
     encodeGifV2Library,
     type FavoriteGif,
     type GifFavoriteCompressionProgress,
+    type GifFavoritePreviewMigrationProgress,
     type GifFolderDirectory,
     type GifFolderFileDirectory,
     type GifFolderManifestFile,
@@ -2410,6 +2411,26 @@ export interface GifFavoriteCompressionPreflight {
     unsupportedCount: number;
 }
 
+function isDiscordHostedGifPreview(value: string) {
+    try {
+        const hostname = new URL(value).hostname.toLowerCase();
+        return (
+            hostname === "discordapp.com" ||
+            hostname.endsWith(".discordapp.com") ||
+            hostname === "discordapp.net" ||
+            hostname.endsWith(".discordapp.net") ||
+            hostname === "discord.com" ||
+            hostname.endsWith(".discord.com")
+        );
+    } catch {
+        return false;
+    }
+}
+
+export function getGifFavoritesWithoutDiscordPreview() {
+    return getFavorites().filter(favorite => !isDiscordHostedGifPreview(favorite.previewUrl));
+}
+
 const GIF_COMPRESSION_SIZE_ESTIMATE_CACHE_LIMIT = 2048;
 const gifCompressionSizeEstimateCache = new Map<string, number | null>();
 
@@ -2974,5 +2995,413 @@ export async function compressGifFavorites(
     progress.failed = result.failed;
     progress.bytesSaved = result.bytesSaved;
     onProgress({ ...progress });
+    return result;
+}
+
+export interface GifFavoritePreviewMigrationResult {
+    migrated: number;
+    failed: number;
+    skipped: number;
+    cancelled: boolean;
+    complete: boolean;
+}
+
+export async function migrateGifFavoritePreviews(
+    channelId: string,
+    signal: AbortSignal,
+    onProgress: (progress: GifFavoritePreviewMigrationProgress) => void,
+    confirmUnresolvedUpload: (filename: string) => Promise<boolean>,
+    accountId = getCurrentGifVaultAccountId(),
+): Promise<GifFavoritePreviewMigrationResult> {
+    if (!accountId)
+        throw new Error("GIF Vault is unavailable until Discord identifies the current account.");
+    if (!isGifVaultAccountCurrent(accountId))
+        throw new DOMException("The Discord account changed.", "AbortError");
+    assertGifRestoreDestination(channelId);
+
+    const nativeMap = getNativeFavoriteMap();
+    const candidates = getFavorites(nativeMap).filter(
+        favorite => !isDiscordHostedGifPreview(favorite.previewUrl),
+    );
+    const result: GifFavoritePreviewMigrationResult = {
+        migrated: 0,
+        failed: 0,
+        skipped: 0,
+        cancelled: false,
+        complete: false,
+    };
+    const progress: GifFavoritePreviewMigrationProgress = {
+        completed: 0,
+        total: candidates.length,
+        phase: "preparing",
+        migrated: 0,
+        failed: 0,
+        skipped: 0,
+    };
+    onProgress({ ...progress });
+
+    const writeCheckpoint = (
+        update: (
+            uploads: GifFolderRestoreUploadCheckpoint[],
+            old: GifFolderRestoreCheckpoint | undefined,
+        ) => GifFolderRestoreUploadCheckpoint[],
+    ) =>
+        updateAccountScopedData<GifFolderRestoreCheckpoint>(
+            RESTORE_CHECKPOINT_KEY,
+            old => ({
+                ...old,
+                channelId,
+                completedAt: Date.now(),
+                completed: false,
+                total: candidates.length,
+                uploads: update(getScopedCheckpointUploads(old), old),
+            }),
+            accountId,
+        );
+
+    const replaceFavorite = async (
+        nativeKey: string,
+        sourceIdentity: string,
+        mediaExtension: string,
+        confirmed: UploadedGifFile,
+    ) => {
+        if (!isGifVaultAccountCurrent(accountId))
+            throw new DOMException("The Discord account changed.", "AbortError");
+        const replacement = {
+            url: confirmed.url,
+            src: confirmed.proxyUrl,
+            downloadUrl: confirmed.url,
+            format:
+                mediaExtension === "mp4" || mediaExtension === "webm"
+                    ? 2
+                    : 1,
+            width: confirmed.width,
+            height: confirmed.height,
+        };
+        const imported = await importGifVaultBackupData(
+            {
+                version: BACKUP_VERSION,
+                favoriteGifs: { [confirmed.url]: replacement },
+                library: encodeGifV2Library(readLibraryData(undefined)),
+            },
+            accountId,
+            signal,
+            new Map<string, VerifiedGifFavoriteReplacement>([
+                [
+                    confirmed.url,
+                    {
+                        nativeKey,
+                        sourceIdentity,
+                        requireSourceKeyMatch: true,
+                    },
+                ],
+            ]),
+        );
+        if (imported.merged !== 1 || imported.added !== 0)
+            throw new Error(
+                "The uploaded preview could not safely replace its original Discord favorite.",
+            );
+    };
+
+    try {
+        for (const [index, favorite] of candidates.entries()) {
+            if (signal.aborted) {
+                result.cancelled = true;
+                break;
+            }
+            if (!isGifVaultAccountCurrent(accountId))
+                throw new DOMException("The Discord account changed.", "AbortError");
+
+            progress.currentTitle = favorite.title;
+            progress.completed = index;
+            progress.phase = "preparing";
+            onProgress({ ...progress });
+
+            try {
+                const nativeFavorite = nativeMap[favorite.key];
+                if (!isRecord(nativeFavorite)) {
+                    result.skipped++;
+                    continue;
+                }
+                const sourceIdentity = getCompressionSourceIdentity(favorite.key, nativeFavorite);
+                if (!sourceIdentity) {
+                    result.skipped++;
+                    continue;
+                }
+                const source = getUniqueNativeFavorite(sourceIdentity, nativeMap);
+                if (!source || source.nativeKey !== favorite.key) {
+                    result.failed++;
+                    logger.error(
+                        `Could not uniquely identify favorite "${favorite.title}" for preview migration`,
+                    );
+                    continue;
+                }
+
+                const currentFavorite = getFavorites(getNativeFavoriteMap()).find(
+                    item => item.key === source.nativeKey,
+                );
+                if (!currentFavorite || isDiscordHostedGifPreview(currentFavorite.previewUrl)) {
+                    result.skipped++;
+                    continue;
+                }
+                const urls = await getGifUrlCandidates(currentFavorite);
+                if (!urls.length) throw new Error("No downloadable media URL was found.");
+
+                progress.phase = "downloading";
+                onProgress({ ...progress });
+                const media = await resolveValidatedGifMedia(currentFavorite, signal, true, urls);
+                const filename = `gif-vault-preview-migration-${index + 1}.${media.extension}`;
+                const file = new File([await media.blob.arrayBuffer()], filename, {
+                    type:
+                        MIME_TYPES[media.extension] ??
+                        media.blob.type ??
+                        "application/octet-stream",
+                });
+                const files = Object.create(null) as Record<string, File>;
+                files[filename] = file;
+                const descriptor = await createRestoreUploadDescriptor(
+                    { kind: "files", files },
+                    filename,
+                    {
+                        name: currentFavorite.title,
+                        manifestKey: sourceIdentity,
+                        manifestEntry: source.favorite,
+                        folders: [],
+                        folderIds: [],
+                        mediaFormat: media.extension,
+                        width: currentFavorite.width,
+                        height: currentFavorite.height,
+                    },
+                    file.size,
+                );
+                descriptor.sha256 = await descriptor.getSha256();
+                throwIfGifOperationAborted(signal);
+
+                const { value: checkpoint } =
+                    await getAccountScopedData<GifFolderRestoreCheckpoint>(
+                        RESTORE_CHECKPOINT_KEY,
+                        RESTORE_CHECKPOINT_KEY,
+                        accountId,
+                    );
+                let checkpointUpload = getScopedCheckpointUploads(checkpoint).find(
+                    upload =>
+                        upload.sourceIdentity === sourceIdentity &&
+                        (upload.channelId ?? checkpoint?.channelId) === channelId,
+                );
+                if (checkpointUpload) {
+                    let checkpointUrl =
+                        checkpointUpload.sha256 === descriptor.sha256
+                            ? httpUrl(checkpointUpload.url)
+                            : undefined;
+                    if (
+                        checkpointUrl &&
+                        (await checkGifUrlReachability(checkpointUrl, signal)) !== "reachable"
+                    )
+                        checkpointUrl = undefined;
+                    if (!checkpointUrl && checkpointUpload.messageId) {
+                        checkpointUrl = await findCheckpointAttachmentUrl(
+                            channelId,
+                            checkpointUpload,
+                            signal,
+                            accountId,
+                        );
+                        if (checkpointUrl && checkpointUpload.sha256 === descriptor.sha256) {
+                            const refreshedUrl = checkpointUrl;
+                            await updateAccountScopedData<GifFolderRestoreCheckpoint>(
+                                RESTORE_CHECKPOINT_KEY,
+                                old => ({
+                                    ...old,
+                                    channelId,
+                                    uploads: getScopedCheckpointUploads(old).map(upload =>
+                                        upload.sourceIdentity === sourceIdentity &&
+                                        (upload.channelId ?? old?.channelId) === channelId
+                                            ? {
+                                                  ...upload,
+                                                  url: refreshedUrl,
+                                                  proxyUrl: refreshedUrl,
+                                                  attachmentId:
+                                                      upload.attachmentId ??
+                                                      upload.allocatedAttachmentId,
+                                                  status: "confirmed",
+                                              }
+                                            : upload,
+                                    ),
+                                }),
+                                accountId,
+                            );
+                            checkpointUpload = {
+                                ...checkpointUpload,
+                                url: refreshedUrl,
+                                proxyUrl: refreshedUrl,
+                                status: "confirmed",
+                            };
+                        }
+                    }
+
+                    if (checkpointUrl && checkpointUpload.sha256 === descriptor.sha256) {
+                        progress.phase = "replacing";
+                        onProgress({ ...progress });
+                        await replaceFavorite(source.nativeKey, sourceIdentity, media.extension, {
+                            name: currentFavorite.title,
+                            filename,
+                            url: checkpointUrl,
+                            proxyUrl: httpUrl(checkpointUpload.proxyUrl) ?? checkpointUrl,
+                            width: checkpointUpload.width,
+                            height: checkpointUpload.height,
+                        });
+                        result.migrated++;
+                        continue;
+                    }
+
+                    if (!(await confirmUnresolvedUpload(filename))) {
+                        result.failed++;
+                        continue;
+                    }
+                    await updateAccountScopedData<GifFolderRestoreCheckpoint>(
+                        RESTORE_CHECKPOINT_KEY,
+                        old => ({
+                            ...old,
+                            uploads: getScopedCheckpointUploads(old).filter(
+                                upload =>
+                                    upload.sourceIdentity !== sourceIdentity ||
+                                    (upload.channelId ?? old?.channelId) !== channelId,
+                            ),
+                        }),
+                        accountId,
+                    );
+                }
+
+                let activeSourceIdentity: string | undefined;
+                const publication: RestorePublicationCallbacks = {
+                    beforePublish: async (nonce, batch) => {
+                        if (
+                            batch.length !== 1 ||
+                            !batch[0].sourceIdentity ||
+                            !batch[0].sha256 ||
+                            !batch[0].allocatedAttachmentId
+                        )
+                            throw new Error(
+                                "GIF Vault could not persist a complete pending migration checkpoint.",
+                            );
+                        if (!isGifVaultAccountCurrent(accountId))
+                            throw new DOMException("The Discord account changed.", "AbortError");
+                        const upload = batch[0];
+                        await writeCheckpoint((uploads, old) => {
+                            if (
+                                uploads.some(
+                                    item =>
+                                        item.sourceIdentity === sourceIdentity &&
+                                        (item.channelId ?? old?.channelId) === channelId,
+                                )
+                            )
+                                throw new Error(
+                                    "A previous upload checkpoint for this favorite must be resolved first.",
+                                );
+                            const records = new Map(
+                                uploads.map(item => [
+                                    `${item.channelId ?? old?.channelId ?? ""}\u0000${item.sourceIdentity ?? ""}`,
+                                    item,
+                                ]),
+                            );
+                            records.set(`${channelId}\u0000${sourceIdentity}`, {
+                                sourceIdentity,
+                                channelId,
+                                allocatedAttachmentId: upload.allocatedAttachmentId,
+                                publicationNonce: nonce,
+                                sha256: upload.sha256,
+                                status: "pending",
+                            });
+                            return [...records.values()];
+                        });
+                        activeSourceIdentity = sourceIdentity;
+                    },
+                    uncertain: async (nonce, messageId) => {
+                        await writeCheckpoint(uploads =>
+                            markUncertainRestoreCheckpoints(
+                                uploads,
+                                nonce,
+                                messageId,
+                                channelId,
+                                new Set(activeSourceIdentity ? [activeSourceIdentity] : []),
+                            ),
+                        );
+                    },
+                    rejected: async nonce => {
+                        await writeCheckpoint(uploads =>
+                            rejectRestoreCheckpoints(uploads, nonce, channelId),
+                        );
+                    },
+                    confirmed: async uploads => {
+                        await writeCheckpoint((existing, old) =>
+                            confirmRestoreCheckpoints(existing, old?.channelId, channelId, uploads),
+                        );
+                    },
+                };
+                progress.phase = "uploading";
+                onProgress({ ...progress });
+                let uploadFailure: unknown;
+                const uploaded = await uploadGifFilesToChannel(
+                    channelId,
+                    [descriptor],
+                    signal,
+                    () => undefined,
+                    publication,
+                    (_upload, error) => {
+                        uploadFailure = error;
+                    },
+                    accountId,
+                );
+                if (uploaded.length !== 1) {
+                    if (uploadFailure instanceof Error) throw uploadFailure;
+                    throw new Error("Discord did not confirm the preview migration upload.");
+                }
+                throwIfGifOperationAborted(signal);
+
+                progress.phase = "replacing";
+                onProgress({ ...progress });
+                await replaceFavorite(
+                    source.nativeKey,
+                    sourceIdentity,
+                    media.extension,
+                    uploaded[0],
+                );
+                result.migrated++;
+            } catch (error) {
+                if (
+                    signal.aborted ||
+                    (error instanceof DOMException && error.name === "AbortError")
+                ) {
+                    result.cancelled = true;
+                    break;
+                }
+                result.failed++;
+                logger.error(`Failed to migrate preview for "${favorite.title}"`, error);
+            } finally {
+                progress.completed = index + 1;
+                progress.migrated = result.migrated;
+                progress.failed = result.failed;
+                progress.skipped = result.skipped;
+                progress.phase = result.cancelled ? "cancelled" : "preparing";
+                progress.currentTitle = candidates[index + 1]?.title;
+                onProgress({ ...progress });
+            }
+            if (result.cancelled) break;
+        }
+    } finally {
+        result.complete =
+            !result.cancelled &&
+            result.failed === 0 &&
+            getGifFavoritesWithoutDiscordPreview().length === 0;
+        progress.phase = result.cancelled
+            ? "cancelled"
+            : result.complete
+              ? "complete"
+              : "error";
+        progress.migrated = result.migrated;
+        progress.failed = result.failed;
+        progress.skipped = result.skipped;
+        onProgress({ ...progress });
+    }
+
     return result;
 }
